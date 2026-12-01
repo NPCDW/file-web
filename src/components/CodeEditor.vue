@@ -20,7 +20,8 @@ globalThis.MonacoEnvironment = {
   getWorker: (_workerId, label) => label === 'json' ? new JsonWorker() : new EditorWorker(),
 }
 
-const props = defineProps<{ modelValue: string; path: string; readonly?: boolean; asText?: boolean }>()
+const props = defineProps<{ modelValue: string; path: string; dark: boolean; readonly?: boolean; asText?: boolean }>()
+const editorTheme = (dark: boolean) => dark ? 'vs-dark' : 'vs'
 const emit = defineEmits<{ 'update:modelValue': [value: string]; error: [] }>()
 const host = ref<HTMLElement>()
 let instance: monaco.editor.IStandaloneCodeEditor | undefined
@@ -33,7 +34,7 @@ onMounted(() => {
     model = monaco.editor.createModel(props.modelValue, props.asText ? 'plaintext' : undefined, monaco.Uri.from({ scheme: 'inmemory', path: '/' + props.path }))
     instance = monaco.editor.create(host.value, {
       model,
-      theme: 'vs',
+      theme: editorTheme(props.dark),
       automaticLayout: true,
       ariaLabel: `文本编辑器：${props.path}`,
       readOnly: props.readonly ?? false,
@@ -52,6 +53,7 @@ onMounted(() => {
   }
 })
 
+watch(() => props.dark, dark => { if (instance) monaco.editor.setTheme(editorTheme(dark)) })
 watch(() => props.readonly, readOnly => instance?.updateOptions({ readOnly: readOnly ?? false }))
 onBeforeUnmount(() => { change?.dispose(); instance?.dispose(); model?.dispose() })
 </script>

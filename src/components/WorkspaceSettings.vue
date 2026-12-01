@@ -1,18 +1,19 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue'
-import { AlertCircle, ArrowLeft, Folder, LoaderCircle, Plus, Save, X } from 'lucide-vue-next'
+import { AlertCircle, Folder, LoaderCircle, Plus, Save, X } from 'lucide-vue-next'
 import { messageOf } from '../api'
 import type { Settings, SettingsPatch, StartupField } from '../api'
 import { MIB, TEXT_LIMIT } from '../files'
 import { layoutLabels, parseMib } from '../preferences'
 import type { Preferences } from '../preferences'
+import type { ThemePreference } from '../useTheme'
 
+const theme = defineModel<ThemePreference>('theme', { required: true })
 const props = defineProps<{
   path: string; settings: Settings; saving: boolean
   updateSettings: (changes: SettingsPatch) => Promise<Settings>
   addShortcut: (path: string) => Promise<Settings>
 }>()
-const emit = defineEmits<{ back: [] }>()
 
 const startupFields = [
   { key: 'root', label: '文件根目录', placeholder: '例如：/data' },
@@ -149,12 +150,24 @@ async function savePreferences() {
     <div class="intro-text">
       <div class="eyebrow"><span></span> 文件管理</div>
       <h1 id="page-title">设置</h1>
-      <p>管理服务器启动参数、快捷目录和文件偏好。设置保存在服务器上。</p>
+      <p>管理外观、服务器启动参数、快捷目录和文件偏好。</p>
     </div>
-    <button type="button" class="button button-white" @click="emit('back')"><ArrowLeft :size="17" />返回文件</button>
   </section>
 
   <div class="settings-panels">
+    <section class="file-panel settings-panel" aria-labelledby="appearance-heading">
+      <h2 id="appearance-heading">外观</h2>
+      <p id="theme-hint">主题立即生效，仅保存在当前浏览器。</p>
+      <div class="settings-form">
+        <label for="theme-preference">主题</label>
+        <select id="theme-preference" v-model="theme" aria-describedby="theme-hint">
+          <option value="system">跟随系统</option>
+          <option value="light">浅色</option>
+          <option value="dark">深色</option>
+        </select>
+      </div>
+    </section>
+
     <section class="file-panel settings-panel" aria-labelledby="startup-heading">
       <h2 id="startup-heading">服务器启动参数</h2>
       <p>启动参数在服务重启后生效。由环境变量覆盖的项目为只读。</p>
@@ -175,7 +188,7 @@ async function savePreferences() {
               <option :value="true">开启（仅 HTTPS）</option>
               <option :value="false">关闭</option>
             </select>
-            <p id="startup-cookies-hint" class="form-hint">生产环境请保持开启。</p>
+            <p id="startup-cookies-hint" class="form-hint">通过 HTTPS 部署时，建议开启。</p>
           </div>
           <div>
             <label for="startup-token">访问令牌<span v-if="locked('token')" class="settings-lock" :title="envNames.token">环境变量覆盖 · 只读</span></label>

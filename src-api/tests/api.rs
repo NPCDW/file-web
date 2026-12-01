@@ -260,6 +260,52 @@ async fn create_save_copy_move_and_delete_without_overwriting() {
 }
 
 #[tokio::test]
+async fn nearest_listing_resolves_longest_directory_prefix() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.root.path().join("资料/inner")).unwrap();
+    fixture.fixture("资料/inner/report.txt", "report");
+    let outside = tempfile::tempdir().unwrap();
+    fs::create_dir(outside.path().join("private")).unwrap();
+    symlink(outside.path(), fixture.root.path().join("资料/link")).unwrap();
+
+    for (input, expected) in [
+        ("%E8%B5%84%E6%96%99/inner", "资料/inner"),
+        ("%E8%B5%84%E6%96%99/inner/missing/child", "资料/inner"),
+        ("%E8%B5%84%E6%96%99/inner/report.txt", "资料/inner"),
+        ("%E8%B5%84%E6%96%99/link/private", "资料"),
+        ("missing/child", ""),
+        ("", ""),
+    ] {
+        let uri = format!("/api/list?path={input}&nearest=true");
+        let response = fixture.call("GET", &uri, None).await;
+        assert_eq!(response.status(), StatusCode::OK, "{uri}");
+        let listing = json_body(response).await;
+        assert_eq!(listing["directory"]["path"], expected, "{uri}");
+        if expected == "资料/inner" {
+            assert_eq!(listing["entries"][0]["path"], "资料/inner/report.txt");
+        }
+    }
+
+    for (uri, expected) in [
+        ("/api/list?path=missing/child", StatusCode::NOT_FOUND),
+        (
+            "/api/list?path=%E8%B5%84%E6%96%99/inner/report.txt&nearest=false",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/api/list?path=missing/%2e%2e&nearest=true",
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        assert_eq!(
+            fixture.call("GET", uri, None).await.status(),
+            expected,
+            "{uri}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn paths_and_symlinks_stay_within_managed_directory() {
     let fixture = Fixture::new();
     let outside = tempfile::tempdir().unwrap();

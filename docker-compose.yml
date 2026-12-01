@@ -1,6 +1,7 @@
 services:
   file-web:
     image: npcdw/file-web:latest
+    container_name: file-web
     restart: unless-stopped
     user: "${FILE_WEB_UID:-10001}:${FILE_WEB_GID:-10001}"
     ports:
@@ -9,10 +10,7 @@ services:
       - "${FILE_WEB_DATA:-./data}:/data"
       - "./config:/app/config"
     environment:
-      - FILE_WEB_ROOT
-      - FILE_WEB_UI
-      - FILE_WEB_TOKEN
-      - FILE_WEB_SECURE_COOKIE
-      - FILE_WEB_UPLOAD_LIMIT
+      - FILE_WEB_ROOT=/data
+      - FILE_WEB_TOKEN=your-password,>32
       - LANG=C.UTF-8
       - TZ=Asia/Shanghai

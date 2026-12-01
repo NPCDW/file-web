@@ -128,14 +128,26 @@ impl Files {
     }
 
     // Each component is opened relative to a pinned directory, without following links.
-    fn directory(&self, path: &str) -> Result<OwnedFd> {
+    fn resolve_directory<'a>(&self, path: &'a str, nearest: bool) -> Result<(OwnedFd, &'a str)> {
         let mut dir = rustix::io::dup(&self.root)?;
+        let mut end = 0;
         if !path.is_empty() {
             for part in path.split('/') {
-                dir = fs::openat(&dir, part, dir_flags(), Mode::empty())?;
+                match fs::openat(&dir, part, dir_flags(), Mode::empty()) {
+                    Ok(child) => {
+                        dir = child;
+                        end += usize::from(end != 0) + part.len();
+                    }
+                    Err(Errno::NOENT | Errno::NOTDIR) if nearest => break,
+                    Err(err) => return Err(err.into()),
+                }
             }
         }
-        Ok(dir)
+        Ok((dir, &path[..end]))
+    }
+
+    fn directory(&self, path: &str) -> Result<OwnedFd> {
+        self.resolve_directory(path, false).map(|(dir, _)| dir)
     }
 
     fn parent(&self, path: &str) -> Result<(OwnedFd, CString)> {
@@ -147,9 +159,9 @@ impl Files {
         ))
     }
 
-    pub fn list(&self, path: &str) -> Result<Listing> {
+    pub fn list(&self, path: &str, nearest: bool) -> Result<Listing> {
         validate_path(path, true)?;
-        let dir = self.directory(path)?;
+        let (dir, path) = self.resolve_directory(path, nearest)?;
         let directory = Entry::new(path, &fs::fstat(&dir)?);
         let mut entries = Vec::new();
         for item in Dir::read_from(&dir)? {

@@ -100,7 +100,7 @@ export const api = {
   logout: () => request<void>('/api/logout', { method: 'POST' }),
   settings: () => request<Settings>('/api/settings'),
   patchSettings: (changes: SettingsPatch) => request<Settings>('/api/settings', json('PATCH', changes)),
-  list: (path: string) => request<Listing>(pathUrl('list', path)),
+  list: (path: string, nearest = false) => request<Listing>(pathUrl('list', path) + (nearest ? '&nearest=true' : '')),
   info: (path: string) => request<Entry>(pathUrl('info', path)),
   text: (path: string, asText = false) => request<TextFile>(pathUrl('text', path) + (asText ? '&asText=true' : '')),
   save: (path: string, text: string, version: string, asText = false) => request<Entry & { version: string }>('/api/text', json('PUT', { path, text, version, asText })),

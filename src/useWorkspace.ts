@@ -1,7 +1,7 @@
 import { computed, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
 import { api, ApiError, messageOf, pathUrl, renewAuthEpoch, setUnauthorizedHandler } from './api'
 import type { Entry, Settings, SettingsPatch } from './api'
-import { collator, formatSize, joinPath, parentPath, routeEntry, textLimit, typeLabel, validateName, validatePath } from './files'
+import { collator, formatSize, joinPath, navigationPath, parentPath, routeEntry, textLimit, typeLabel, validateName, validatePath } from './files'
 import type { OpenIntent } from './files'
 
 export type Operation = 'new-folder' | 'new-file' | 'rename' | 'move' | 'copy'
@@ -201,24 +201,44 @@ export function useWorkspace() {
     })
   }
 
-  async function load(next = path.value) {
+  function selectDirectory(next: string) {
+    if (next === path.value) return
+    path.value = next
+    entries.value = []
+    filter.value = ''
+  }
+
+  async function load(next = path.value, nearest = false) {
     if (!active() || !settings.value) return
     const sequence = ++listSequence
-    if (next !== path.value) {
-      path.value = next
-      entries.value = []
-      filter.value = ''
+    if (!nearest) {
+      selectDirectory(next)
+      listError.value = ''
     }
     loading.value = true
-    listError.value = ''
     try {
-      const result = await api.list(next)
+      const result = await api.list(next, nearest)
       if (sequence !== listSequence) return
+      if (nearest) {
+        selectDirectory(result.directory.path)
+        if (next !== result.directory.path) flash('已打开最近的父目录。')
+      }
+      listError.value = ''
       entries.value = result.entries
     } catch (reason) {
-      if (sequence === listSequence) listError.value = messageOf(reason)
+      if (sequence !== listSequence) return
+      if (nearest) flash(messageOf(reason), true)
+      else listError.value = messageOf(reason)
     } finally {
       if (sequence === listSequence) loading.value = false
+    }
+  }
+
+  function navigate(input: string) {
+    try {
+      return load(navigationPath(input), true)
+    } catch (reason) {
+      flash(messageOf(reason), true)
     }
   }
 
@@ -471,7 +491,7 @@ export function useWorkspace() {
     session, token, loginBusy, loginError, loginNotice, logoutBusy, path, entries, loading, listError, filter,
     settings, settingsLoading, settingsError, settingsSaving, loadSettings, updateSettings, addShortcut,
     sort, crumbs, visibleEntries, directoryCount, dialog, dialogBusy, dirty, upload, uploadFailures, downloading, toast,
-    connect, disconnect, load, changeSort, openEntry, openDetails, confirmOpen, mediaFailed, saveEditor, startOperation, submitOperation,
+    connect, disconnect, load, navigate, changeSort, openEntry, openDetails, confirmOpen, mediaFailed, saveEditor, startOperation, submitOperation,
     startDelete, confirmDelete, closeDialog, uploadFiles, download, flash,
   }
 }

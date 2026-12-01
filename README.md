@@ -6,7 +6,8 @@
 - 支持浏览目录、查看详情、新建文件和目录、上传、下载、复制、移动、重命名与删除。目录删除会递归删除且**没有回收站**。创建、上传、复制、移动、重命名均不会覆盖已存在的项目。
 - 支持预览常见 UTF-8 文本/代码、图片以及浏览器可解码的音频和视频。HTML、SVG 和 Markdown 以源码文本预览，不执行其中的内容。预览和 Monaco 编辑器都支持全屏；未识别格式的普通文件可以从详情尝试「作为文本文件编辑」，只接受不含空字符的 UTF-8。
 - 从文件列表打开文件时，优先编辑，其次预览，两者都不可用时显示详情。默认达到 **1 MiB（1,048,576 字节）**时，在对应的编辑或预览对话框内确认后才加载内容。文本始终受服务端 **16 MiB** 上限约束；超限仍可查看详情和下载，媒体和普通下载使用流式响应。
-- 在侧栏底部「设置」中可配置快捷目录、预览和编辑上限及自动加载阈值。文件列表可切换列表、紧凑和网格视图。这些偏好由服务端保存，同一实例的客户端共用，保存后无需重启。
+- 在「设置」中可切换跟随系统（默认）、浅色或深色主题，主题只保存在当前浏览器。
+- 文件列表默认使用紧凑视图，可切换为列表或网格。快捷目录、布局、预览和编辑上限及自动加载阈值等文件偏好由服务端保存，同一实例的客户端共用，保存后无需重启。
 
 ## Docker Compose 部署
 
@@ -21,7 +22,7 @@ docker compose up -d
 
 服务首次启动会在宿主机 `./config/config.yml` 中生成随机登录令牌。可在服务器上用 `sudo less config/config.yml` 查看 `token` 字段，无需预先创建 `.env`。配置目录必须允许容器用户写入；如从备份恢复 YAML，也应确保该文件归该用户所有，权限为 `0600`。不要把 `config/`、`.env` 或令牌提交到 Git。
 
-应用默认只映射到服务器的 `127.0.0.1:8080`。在公网或内网使用时，请在同一台服务器上通过 **HTTPS 反向代理**转发到 `127.0.0.1:8080`，并在浏览器中打开 HTTPS 地址后输入令牌。Caddy 的最简示例（替换为实际域名）：
+应用默认只映射到服务器的 `127.0.0.1:8080`。在公网或内网使用时，请在同一台服务器上通过 **HTTPS 反向代理**转发到 `127.0.0.1:8080`，显式开启 Secure Cookie（在 YAML 中设置 `secure_cookies: true` 后重启服务，或将 `FILE_WEB_SECURE_COOKIE=true` 传入容器并重新创建容器），再打开 HTTPS 地址输入令牌。Caddy 的最简示例（替换为实际域名）：
 
 ```caddyfile
 files.example.com {
@@ -29,7 +30,7 @@ files.example.com {
 }
 ```
 
-仅在本机测试 HTTP 时，可以在未设置 `FILE_WEB_SECURE_COOKIE` 覆盖项的情况下，将 YAML 中的 `secure_cookies` 改为 `false`，执行 `docker compose restart file-web`，再打开 `http://127.0.0.1:8080`。不要为了远程访问关闭 Secure Cookie 或直接暴露 HTTP；上传大文件时还需检查反向代理的大小和超时设置。
+新配置默认关闭 Secure Cookie，本机测试可直接打开 `http://127.0.0.1:8080`。已有配置若显式开启，不会在升级时被覆盖。不要为了远程访问关闭 Secure Cookie 或直接暴露 HTTP；上传大文件时还需检查反向代理的大小和超时设置。
 
 | Compose 变量 | 说明 |
 | --- | --- |
@@ -54,13 +55,13 @@ files.example.com {
 | `root` | `data` | `FILE_WEB_ROOT` |
 | `web_root` | `dist` | `FILE_WEB_UI` |
 | `token` | 安全随机生成，首次登录请从配置文件查看 | `FILE_WEB_TOKEN` |
-| `secure_cookies` | `true` | `FILE_WEB_SECURE_COOKIE` |
+| `secure_cookies` | `false` | `FILE_WEB_SECURE_COOKIE` |
 | `upload_limit` | `1073741824`（单个文件的上传上限，1 GiB） | `FILE_WEB_UPLOAD_LIMIT` |
-| `preferences` | `{maxBytes: null, autoBytes: 1048576, shortcuts: [], layout: list}`（大小单位为字节，`null` 表示不额外限制预览和编辑） | 无 |
+| `preferences` | `{maxBytes: null, autoBytes: 1048576, shortcuts: [], layout: compact}`（大小单位为字节，`null` 表示不额外限制预览和编辑） | 无 |
 
 YAML 中 `root`、`web_root` 的相对路径均以可执行文件所在目录为基准。内置默认 `data` 目录会自动创建；用 `FILE_WEB_ROOT` 覆盖时，必须指定已存在的绝对路径。`FILE_WEB_UI` 的相对路径仍从进程工作目录解析。管理目录、前端资源和含令牌的配置应分别存放，别把配置放在被管理或对外提供的目录中。
 
-在「设置」页保存管理目录、令牌等运行参数后，需要重启服务才会生效；令牌可以替换但不会在界面回显，新令牌须为 32–512 个无空格的可打印 ASCII 字符。显式设置的环境变量优先于 YAML，不会写入 YAML，对应设置项会锁定。界面偏好由服务端保存，修改后即时生效。
+在「设置」页保存管理目录、令牌等运行参数后，需要重启服务才会生效；令牌可以替换但不会在界面回显，新令牌须为 32–512 个无空格的可打印 ASCII 字符。显式设置的环境变量优先于 YAML，不会写入 YAML，对应设置项会锁定。文件偏好由服务端保存，修改后即时生效。
 
 ## 本地开发
 
@@ -69,11 +70,11 @@ YAML 中 `root`、`web_root` 的相对路径均以可执行文件所在目录为
 ```sh
 pnpm install --frozen-lockfile
 mkdir -p data
-FILE_WEB_ROOT="$PWD/data" FILE_WEB_UI="$PWD/dist" FILE_WEB_SECURE_COOKIE=false \
+FILE_WEB_ROOT="$PWD/data" FILE_WEB_UI="$PWD/dist" \
   cargo run --locked --manifest-path src-api/Cargo.toml
 ```
 
-从后端生成的配置文件查看 `token`（默认 Cargo 构建目录下通常是 `src-api/target/debug/config/config.yml`）。另开一个终端运行 `pnpm dev`，打开 Vite 显示的地址（默认 `http://127.0.0.1:5173`）；Vite 会代理 `/api` 到 `127.0.0.1:8080`。
+从后端生成的配置文件查看 `token`（默认 Cargo 构建目录下通常是 `src-api/target/debug/config/config.yml`）。若旧配置显式开启了 Secure Cookie，可在本机开发时用 `FILE_WEB_SECURE_COOKIE=false` 覆盖。另开一个终端运行 `pnpm dev`，打开 Vite 显示的地址（默认 `http://127.0.0.1:5173`）；Vite 会代理 `/api` 到 `127.0.0.1:8080`。
 
 也可先运行 `pnpm build`，再用上面的命令启动后端，直接访问 `http://127.0.0.1:8080`。若不设置 `FILE_WEB_UI`，默认查找的是**可执行文件旁**的 `dist`，不是仓库根目录的 `dist`；也可以在 YAML 的 `web_root` 中写入构建产物的绝对路径或相对于可执行文件目录的路径，并去掉启动命令中的 `FILE_WEB_UI`。
 

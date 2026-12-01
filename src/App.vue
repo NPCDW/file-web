@@ -2,7 +2,7 @@
 import { computed, defineAsyncComponent, defineComponent, h, nextTick, ref, watch } from 'vue'
 import {
   AlertCircle, ArrowDown, ArrowRight, ArrowUp, ArrowUpDown, Check, ChevronDown, ChevronRight, CircleHelp, Download,
-  Eye, EyeOff, FilePlus2, Folder, FolderOpen, FolderPlus, HardDrive, Home, Info, KeyRound, LayoutGrid, List,
+  Eye, EyeOff, FilePlus2, Folder, FolderOpen, FolderPlus, HardDrive, Info, KeyRound, LayoutGrid, List,
   ListTree, LoaderCircle, LockKeyhole, LogOut, Pencil, Plus, RefreshCw, Save, Search, Settings, ShieldCheck, Trash2, Upload, X,
 } from 'lucide-vue-next'
 import { messageOf, pathUrl } from './api'
@@ -11,18 +11,22 @@ import { canEdit, canEditAsText, canPreview, formatDate, formatSize, parentPath,
 import type { OpenIntent } from './files'
 import { layoutLabels } from './preferences'
 import type { Layout } from './preferences'
+import { useTheme } from './useTheme'
 import { operationLabel, useWorkspace } from './useWorkspace'
 import type { Operation, SortKey } from './useWorkspace'
 import DialogFrame from './components/DialogFrame.vue'
 import EntryActions from './components/EntryActions.vue'
 import FileIcon from './components/FileIcon.vue'
+import WorkspaceNavigation from './components/WorkspaceNavigation.vue'
 import WorkspaceSettings from './components/WorkspaceSettings.vue'
+
+const { preference: themePreference, dark } = useTheme()
 
 const {
   session, token, loginBusy, loginError, loginNotice, logoutBusy, path, entries, loading, listError, filter,
   settings, settingsLoading, settingsError, settingsSaving, loadSettings, updateSettings, addShortcut,
   sort, crumbs, visibleEntries, directoryCount, dialog, dialogBusy, dirty, upload, uploadFailures, downloading, toast,
-  connect, disconnect, load, changeSort, openEntry, openDetails, confirmOpen, mediaFailed, saveEditor, startOperation, submitOperation,
+  connect, disconnect, load, navigate, changeSort, openEntry, openDetails, confirmOpen, mediaFailed, saveEditor, startOperation, submitOperation,
   startDelete, confirmDelete, closeDialog, uploadFiles, download, flash,
 } = useWorkspace()
 
@@ -235,33 +239,15 @@ watch(() => dialog.value?.kind, async value => {
       </nav>
       <div class="sidebar-footer">
         <button type="button" class="side-link" :class="{ 'active-shortcut': showSettings }" :aria-current="showSettings ? 'page' : undefined" @click="switchPage(true)"><Settings :size="17" /><span>设置</span></button>
-        <div class="session-card"><span class="session-icon"><ShieldCheck :size="19" /></span><span><strong>安全会话</strong><small><i></i> 已连接</small></span></div>
         <button type="button" class="side-link logout-button" :disabled="logoutBusy" @click="disconnect"><LogOut :size="17" /><span>{{ logoutBusy ? '正在退出…' : '退出登录' }}</span></button>
       </div>
     </aside>
 
     <div class="workspace-content">
-      <header class="topbar">
-        <div class="topbar-left">
-          <span class="brand-mark mobile-brand" aria-hidden="true"><FolderOpen :size="18" /></span>
-          <nav aria-label="当前位置" class="breadcrumb">
-            <ol>
-              <li><button v-if="showSettings || path" type="button" class="crumb-button" @click="showSettings ? switchPage(false) : load('')"><Home :size="15" aria-hidden="true" />我的文件</button><span v-else aria-current="page"><Home :size="15" aria-hidden="true" />我的文件</span></li>
-              <li v-if="showSettings"><ChevronRight :size="14" class="crumb-separator" aria-hidden="true" /><span aria-current="page">设置</span></li>
-              <li v-for="(crumb, index) in showSettings ? [] : crumbs" :key="crumb.path"><ChevronRight :size="14" class="crumb-separator" aria-hidden="true" />
-                <button v-if="index < crumbs.length - 1" type="button" class="crumb-button" :title="crumb.name" @click="load(crumb.path)">{{ crumb.name }}</button>
-                <span v-else aria-current="page" :title="crumb.name">{{ crumb.name }}</span>
-              </li>
-            </ol>
-          </nav>
-        </div>
-        <span class="online-badge" title="已连接文件服务"><i></i>已连接</span>
-        <button type="button" class="icon-button mobile-settings" title="设置" aria-label="设置" :aria-pressed="showSettings" @click="switchPage(!showSettings)"><Settings :size="18" /></button>
-        <button type="button" class="icon-button mobile-logout" title="退出登录" aria-label="退出登录" :disabled="logoutBusy" @click="disconnect"><LogOut :size="18" /></button>
-      </header>
+      <WorkspaceNavigation v-if="showSettings" show-settings :logout-busy="logoutBusy" @settings="switchPage" @logout="disconnect" />
 
       <main id="main-content" ref="mainContent" class="content" tabindex="-1">
-        <WorkspaceSettings v-if="showSettings" :path="path" :settings="settings" :saving="settingsSaving" :update-settings="updateSettings" :add-shortcut="addShortcut" @back="switchPage(false)" />
+        <WorkspaceSettings v-if="showSettings" v-model:theme="themePreference" :path="path" :settings="settings" :saving="settingsSaving" :update-settings="updateSettings" :add-shortcut="addShortcut" />
         <template v-else>
         <section class="page-intro" aria-labelledby="page-title">
           <div class="intro-text">
@@ -287,6 +273,7 @@ watch(() => dialog.value?.kind, async value => {
           <div><strong>部分文件上传失败</strong><ul><li v-for="(failure, index) in uploadFailures" :key="index">{{ failure }}</li></ul></div><button type="button" class="icon-button" aria-label="关闭上传错误" @click="uploadFailures = []"><X :size="17" /></button>
         </section>
 
+        <WorkspaceNavigation class="file-topbar" :crumbs="crumbs" :path="path" :logout-busy="logoutBusy" @browse="load" @navigate="navigate" @settings="switchPage" @logout="disconnect" />
         <section class="file-panel" aria-labelledby="list-title" :aria-busy="loading">
           <header class="list-toolbar">
             <div class="list-label"><div class="list-symbol"><List :size="19" /></div><h2 id="list-title">文件列表</h2><span class="count">{{ entries.length }} 项</span></div>
@@ -388,7 +375,7 @@ watch(() => dialog.value?.kind, async value => {
         <p v-if="dialog.error" class="notice notice-error" role="alert">{{ dialog.error }}</p>
         <p v-if="dialog.loading" class="dialog-loading" role="status"><LoaderCircle :size="20" class="spin" />正在读取文本…</p>
         <template v-else-if="dialog.version !== null || !dialog.error || dialog.text !== ''">
-          <CodeEditor :key="dialog.entry.path" v-model="dialog.text" :path="dialog.entry.path" :as-text="dialog.asText" :readonly="dialog.saving || dialog.discard || dialog.version === null" @error="dialog.error = 'Monaco 编辑器无法启动，请刷新页面后重试。'" />
+          <CodeEditor :key="dialog.entry.path" v-model="dialog.text" :path="dialog.entry.path" :dark="dark" :as-text="dialog.asText" :readonly="dialog.saving || dialog.discard || dialog.version === null" @error="dialog.error = 'Monaco 编辑器无法启动，请刷新页面后重试。'" />
           <p v-if="dialog.discard" class="notice notice-warning" role="alert"><AlertCircle :size="18" />你有未保存的更改。放弃后，这些更改将丢失。</p>
         </template>
       </template>

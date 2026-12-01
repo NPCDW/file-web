@@ -35,13 +35,42 @@ fn generates_private_defaults_once() {
     assert_eq!(settings.root, base.path().join("data"));
     assert!(settings.root.is_dir());
     assert_eq!(settings.web_root, base.path().join("dist"));
-    assert!(settings.secure_cookies);
+    assert!(!settings.secure_cookies);
+    let saved = read_config(file).unwrap();
+    assert!(!saved.secure_cookies);
+    assert!(saved.preferences.layout == Layout::Compact);
     assert_eq!(settings.upload_limit, 1024 * 1024 * 1024);
     assert!(settings.token.len() >= 32);
 
     let (_, restarted, _) = ConfigStore::open(base.path(), Overrides::default()).unwrap();
     assert_eq!(settings.token, restarted.token);
     assert_eq!(fs::read(file).unwrap(), contents);
+}
+
+#[test]
+fn missing_fields_default_without_overriding_explicit_values() {
+    let base = tempfile::tempdir().unwrap();
+    let (store, settings, _) = ConfigStore::open(base.path(), Overrides::default()).unwrap();
+    let token = settings.token;
+
+    fs::write(&store.path, format!("token: {token}\npreferences: {{}}\n")).unwrap();
+    let (missing, settings, _) = ConfigStore::open(base.path(), Overrides::default()).unwrap();
+    assert!(!settings.secure_cookies);
+    assert!(read_config(&missing.path).unwrap().preferences.layout == Layout::Compact);
+
+    let explicit = format!("token: {token}\nsecure_cookies: true\npreferences:\n  layout: list\n");
+    fs::write(&store.path, &explicit).unwrap();
+    let (_, settings, _) = ConfigStore::open(base.path(), Overrides::default()).unwrap();
+    assert!(settings.secure_cookies);
+    assert!(read_config(&store.path).unwrap().preferences.layout == Layout::List);
+
+    let env = Overrides {
+        secure_cookies: Some(false),
+        ..Overrides::default()
+    };
+    let (_, settings, _) = ConfigStore::open(base.path(), env).unwrap();
+    assert!(!settings.secure_cookies);
+    assert_eq!(fs::read_to_string(&store.path).unwrap(), explicit);
 }
 
 #[test]
@@ -81,14 +110,14 @@ fn environment_wins_without_changing_yaml() {
         web_root: Some(assets.clone()),
         bind: Some("0.0.0.0:9000".into()),
         token: Some(ENV_TOKEN.into()),
-        secure_cookies: Some(false),
+        secure_cookies: Some(true),
         upload_limit: Some(42),
     };
     let (store, settings, address) = ConfigStore::open(base.path(), env).unwrap();
     assert_eq!(settings.root, root);
     assert_eq!(settings.web_root, assets);
     assert_eq!(settings.token, ENV_TOKEN);
-    assert!(!settings.secure_cookies);
+    assert!(settings.secure_cookies);
     assert_eq!(settings.upload_limit, 42);
     assert_eq!(address, "0.0.0.0:9000".parse().unwrap());
     assert!(!base.path().join("data").exists());
@@ -103,7 +132,7 @@ fn environment_wins_without_changing_yaml() {
     assert_eq!(saved.web_root, Path::new("dist"));
     assert_eq!(saved.bind, "127.0.0.1:8080");
     assert_ne!(saved.token.as_deref(), Some(ENV_TOKEN));
-    assert!(saved.secure_cookies);
+    assert!(!saved.secure_cookies);
     assert_eq!(saved.upload_limit, 1024 * 1024 * 1024);
     assert!(saved.preferences.layout == Layout::Grid);
 }
@@ -138,6 +167,44 @@ async fn body(response: Response) -> Value {
 }
 
 #[tokio::test]
+async fn default_session_cookie_keeps_attributes_except_secure() {
+    let base = tempfile::tempdir().unwrap();
+    let (app, _) = App::with_config(base.path(), Overrides::default()).unwrap();
+    let token = read_config(&base.path().join("config/config.yml"))
+        .unwrap()
+        .token
+        .unwrap();
+    let app = router(Arc::new(app));
+    let login = request(&app, "POST", "/api/login", Some(&token), true, Value::Null).await;
+    assert_eq!(login.status(), StatusCode::NO_CONTENT);
+    let (session, attributes) = login.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split_once("; ")
+        .unwrap();
+    assert_eq!(
+        attributes,
+        "Path=/api; HttpOnly; SameSite=Strict; Max-Age=43200"
+    );
+
+    let logout = app
+        .oneshot(
+            Request::post("/api/logout")
+                .header("x-file-web", "1")
+                .header(header::COOKIE, session)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(logout.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        logout.headers()[header::SET_COOKIE],
+        "file_web_session=; Path=/api; HttpOnly; SameSite=Strict; Max-Age=0"
+    );
+}
+
+#[tokio::test]
 async fn authenticated_web_settings_persist_and_running_parameters_wait_for_restart() {
     let base = tempfile::tempdir().unwrap();
     let (app, _) = App::with_config(base.path(), Overrides::default()).unwrap();
@@ -157,6 +224,8 @@ async fn authenticated_web_settings_persist_and_running_parameters_wait_for_rest
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     let initial = body(response).await;
     assert_eq!(initial["pendingRestart"], false);
+    assert_eq!(initial["secureCookies"], false);
+    assert_eq!(initial["preferences"]["layout"], "compact");
     assert_eq!(initial["preferences"]["maxBytes"], Value::Null);
     assert!(!initial.to_string().contains(&token));
     assert!(initial.get("token").is_none());

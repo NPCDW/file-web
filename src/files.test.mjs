@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { MIB, TEXT_LIMIT, canCopy, canEdit, canEditAsText, canPreview, previewPage, routeEntry, validateName, validatePath } from './files.ts'
+import { MIB, TEXT_LIMIT, canCopy, canEdit, canEditAsText, canPreview, navigationPath, previewPage, routeEntry, validateName, validatePath } from './files.ts'
 import { api, ApiError } from './api.ts'
 import { parseMib } from './preferences.ts'
 
@@ -123,6 +123,28 @@ test('failed settings requests report server errors and can be retried', async t
   t.mock.method(globalThis, 'fetch', async () => ++attempts === 1 ? failure : Response.json(restored))
   await assert.rejects(api.settings(), reason => reason instanceof ApiError && reason.status === 503 && reason.message.includes('设置暂不可用。'))
   assert.deepEqual(await api.settings(), restored)
+})
+
+test('navigation paths accept root slashes and preserve directory names', () => {
+  assert.equal(navigationPath('/资料/ 含空格 /'), '资料/ 含空格 ')
+  assert.equal(navigationPath('资料/记录 #1'), '资料/记录 #1')
+  assert.equal(navigationPath('/'), '')
+  assert.equal(navigationPath(''), '')
+  for (const path of ['//', '//folder', '/folder//', 'a//b', 'a/./b', 'a/../b', 'a\\b', 'a\0b']) {
+    assert.throws(() => navigationPath(path), Error, path)
+  }
+})
+
+test('only typed navigation opts into nearest-directory listing', async t => {
+  const fetch = t.mock.method(globalThis, 'fetch', async url => {
+    const query = new URL(url, 'http://localhost').searchParams
+    assert.equal(query.get('path'), '资料/缺失 #1')
+    return Response.json({ directory: { path: query.has('nearest') ? '资料' : query.get('path') }, entries: [] })
+  })
+  assert.equal((await api.list('资料/缺失 #1', true)).directory.path, '资料')
+  assert.equal((await api.list('资料/缺失 #1')).directory.path, '资料/缺失 #1')
+  assert.match(fetch.mock.calls[0].arguments[0], /&nearest=true$/)
+  assert.doesNotMatch(fetch.mock.calls[1].arguments[0], /nearest/)
 })
 
 test('path checks reject separators in names and traversal or empty path segments', () => {

@@ -44,7 +44,7 @@ impl Default for Config {
             root: DEFAULT_ROOT.into(),
             web_root: "dist".into(),
             token: None,
-            secure_cookies: true,
+            secure_cookies: false,
             upload_limit: 1024 * 1024 * 1024,
             preferences: Preferences::default(),
         }
@@ -54,8 +54,8 @@ impl Default for Config {
 #[derive(Clone, Copy, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Layout {
-    #[default]
     List,
+    #[default]
     Compact,
     Grid,
 }
@@ -75,7 +75,7 @@ impl Default for Preferences {
             max_bytes: None,
             auto_bytes: 1024 * 1024,
             shortcuts: Vec::new(),
-            layout: Layout::List,
+            layout: Layout::default(),
         }
     }
 }

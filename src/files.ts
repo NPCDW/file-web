@@ -76,6 +76,14 @@ export function validatePath(path: string) {
   return ''
 }
 
+export function navigationPath(input: string) {
+  if (!input || input === '/') return ''
+  const path = input.slice(input.startsWith('/') ? 1 : 0, input.endsWith('/') ? -1 : undefined)
+  const problem = validatePath(path)
+  if (problem) throw new Error(problem)
+  return path
+}
+
 export function validateName(name: string) {
   return name.includes('/') ? '名称不能包含斜杠。' : validatePath(name)
 }

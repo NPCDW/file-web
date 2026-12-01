@@ -80,9 +80,22 @@ async fn save_settings(
     ))
 }
 
-async fn list(State(app): State<Arc<App>>, query: QueryInput) -> Result<Json<Listing>> {
-    let path = path(query)?;
-    Ok(Json(app.read(move |files| files.list(&path)).await?))
+#[derive(Deserialize)]
+struct ListQuery {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    nearest: bool,
+}
+
+async fn list(
+    State(app): State<Arc<App>>,
+    query: std::result::Result<Query<ListQuery>, QueryRejection>,
+) -> Result<Json<Listing>> {
+    let Query(ListQuery { path, nearest }) = query.map_err(|_| Error::bad_path())?;
+    Ok(Json(
+        app.read(move |files| files.list(&path, nearest)).await?,
+    ))
 }
 
 async fn info(State(app): State<Arc<App>>, query: QueryInput) -> Result<Json<Entry>> {
