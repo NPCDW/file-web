@@ -1,0 +1,477 @@
+import { computed, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
+import { api, ApiError, messageOf, pathUrl, renewAuthEpoch, setUnauthorizedHandler } from './api'
+import type { Entry, Settings, SettingsPatch } from './api'
+import { collator, formatSize, joinPath, parentPath, routeEntry, textLimit, typeLabel, validateName, validatePath } from './files'
+import type { OpenIntent } from './files'
+
+export type Operation = 'new-folder' | 'new-file' | 'rename' | 'move' | 'copy'
+export type SortKey = 'name' | 'type' | 'size' | 'date'
+type Surface = { entry: Entry; loading: boolean; error: string }
+type Details = Surface & { kind: 'details' }
+type Content = Surface & { gated: boolean }
+type Preview = Content & { kind: 'preview'; text: string; page: number }
+type Editor = Content & { kind: 'editor'; asText: boolean; text: string; savedText: string; version: string | null; saving: boolean; discard: boolean }
+type OperationForm = { kind: 'operation'; mode: Operation; entry?: Entry; value: string; pending: boolean; error: string }
+type DeleteForm = { kind: 'delete'; entry: Entry; pending: boolean; error: string }
+type Dialog = Details | Preview | Editor | OperationForm | DeleteForm
+
+export const operationLabel: Record<Operation, string> = {
+  'new-folder': '新建文件夹', 'new-file': '新建文件', rename: '重命名', move: '移动', copy: '复制',
+}
+
+export function useWorkspace() {
+  const settings = shallowRef<Settings | null>(null)
+  const settingsLoading = ref(false)
+  const settingsError = ref('')
+  const settingsSaving = ref(false)
+  const session = ref<'checking' | 'login' | 'active'>('checking')
+  const token = ref('')
+  const loginBusy = ref(false)
+  const loginError = ref('')
+  const logoutBusy = ref(false)
+  const loginNotice = ref('')
+  const path = ref('')
+  const entries = shallowRef<Entry[]>([])
+  const loading = ref(false)
+  const listError = ref('')
+  const filter = ref('')
+  const sort = ref<{ key: SortKey; descending: boolean }>({ key: 'name', descending: false })
+  const dialog = shallowRef<Dialog | null>(null)
+  const draft = shallowRef<Editor | null>(null)
+  const upload = ref<{ total: number; done: number; name: string } | null>(null)
+  const uploadFailures = ref<string[]>([])
+  const downloading = ref(false)
+  const toast = ref<{ text: string; error: boolean } | null>(null)
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let listSequence = 0
+  let sessionRevision = 0
+
+  const active = () => session.value === 'active'
+  const hasChanges = (editor: Editor) => editor.text !== editor.savedText
+  const dirty = computed(() => Boolean((dialog.value?.kind === 'editor' && hasChanges(dialog.value)) || draft.value))
+  const directoryCount = computed(() => entries.value.filter(entry => entry.kind === 'directory').length)
+  const crumbs = computed(() => {
+    let current = ''
+    return path.value ? path.value.split('/').map(name => ({ name, path: current = joinPath(current, name) })) : []
+  })
+  const visibleEntries = computed(() => {
+    const query = filter.value.trim().toLocaleLowerCase()
+    const { key, descending } = sort.value
+    return entries.value.filter(entry => !query || entry.name.toLocaleLowerCase().includes(query)).sort((a, b) => {
+      if (a.kind === 'directory' && b.kind !== 'directory') return -1
+      if (b.kind === 'directory' && a.kind !== 'directory') return 1
+      const byName = collator.compare(a.name, b.name)
+      const order = key === 'name' ? byName : key === 'size' ? a.size - b.size
+        : key === 'date' ? a.modifiedAt - b.modifiedAt : collator.compare(typeLabel(a), typeLabel(b))
+      return (order || byName) * (descending ? -1 : 1)
+    })
+  })
+  const dialogBusy = computed(() => {
+    const panel = dialog.value
+    return panel?.kind === 'editor' ? panel.saving : panel?.kind === 'delete' || panel?.kind === 'operation' ? panel.pending : false
+  })
+
+  function flash(text: string, error = false) {
+    if (timer) clearTimeout(timer)
+    toast.value = { text, error }
+    if (!error) timer = setTimeout(() => { toast.value = null }, 4500)
+  }
+
+  function endSession(expired = false) {
+    const current = dialog.value
+    if (expired && current?.kind === 'editor' && hasChanges(current)) {
+      draft.value = current
+      current.saving = false
+      current.discard = false
+    } else if (!expired) {
+      draft.value = null
+      path.value = ''
+    }
+    sessionRevision++
+    renewAuthEpoch()
+    listSequence++
+    entries.value = []
+    settings.value = null
+    settingsLoading.value = false
+    settingsError.value = ''
+    settingsSaving.value = false
+    dialog.value = null
+    toast.value = null
+    upload.value = null
+    uploadFailures.value = []
+    downloading.value = false
+    loading.value = false
+    listError.value = ''
+    filter.value = ''
+    loginError.value = ''
+    loginNotice.value = expired ? (draft.value ? '会话已过期。请重新登录以继续编辑，未保存的内容仍在此页面中。' : '会话已过期，请重新登录。') : ''
+    session.value = 'login'
+  }
+
+  function beginSession() {
+    sessionRevision++
+    renewAuthEpoch()
+    session.value = 'active'
+    loginNotice.value = ''
+    void loadSettings()
+  }
+
+  async function loadSettings() {
+    if (!active() || settings.value || settingsLoading.value) return
+    const revision = sessionRevision
+    settingsLoading.value = true
+    settingsError.value = ''
+    try {
+      const result = await api.settings()
+      if (revision !== sessionRevision) return
+      settings.value = result
+      void load(path.value)
+      if (draft.value) {
+        dialog.value = draft.value
+        draft.value = null
+      }
+    } catch (reason) {
+      if (revision === sessionRevision) settingsError.value = messageOf(reason)
+    } finally {
+      if (revision === sessionRevision) settingsLoading.value = false
+    }
+  }
+
+  async function connect() {
+    const value = token.value.trim()
+    if (!value || loginBusy.value) return
+    loginBusy.value = true
+    loginError.value = ''
+    try {
+      await api.login(value)
+      token.value = ''
+      beginSession()
+    } catch (reason) {
+      loginError.value = reason instanceof ApiError && reason.status === 401
+        ? '访问令牌不正确，请确认后重试。' : messageOf(reason)
+    } finally {
+      loginBusy.value = false
+    }
+  }
+
+  async function disconnect() {
+    if (logoutBusy.value) return
+    logoutBusy.value = true
+    try {
+      await api.logout()
+      if (active()) endSession()
+    } catch (reason) {
+      if (active()) flash(messageOf(reason), true)
+    } finally {
+      logoutBusy.value = false
+    }
+  }
+
+  async function persistSettings(build: (current: Settings) => SettingsPatch | Promise<SettingsPatch>) {
+    const current = settings.value
+    if (!current || !active()) throw new Error('尚未加载设置，请重试。')
+    if (settingsSaving.value) throw new Error('正在保存其他设置，请稍后重试。')
+    const revision = sessionRevision
+    settingsSaving.value = true
+    try {
+      const changes = await build(current)
+      if (revision !== sessionRevision) throw new Error('会话已更改，请重试。')
+      const result = await api.patchSettings(changes)
+      if (revision !== sessionRevision) throw new Error('会话已更改，请重试。')
+      settings.value = result
+      return result
+    } finally {
+      if (revision === sessionRevision) settingsSaving.value = false
+    }
+  }
+
+  function updateSettings(changes: SettingsPatch) {
+    return persistSettings(() => changes)
+  }
+
+  function addShortcut(target: string) {
+    return persistSettings(async ({ preferences: { shortcuts } }) => {
+      const problem = validatePath(target)
+      if (problem) throw new Error(problem)
+      if (shortcuts.includes(target)) throw new Error('此目录已在快捷目录中。')
+      const entry = await api.info(target)
+      if (entry.kind !== 'directory') throw new Error('只能将文件夹添加到快捷目录。')
+      if (shortcuts.includes(entry.path)) throw new Error('此目录已在快捷目录中。')
+      return { preferences: { shortcuts: [...shortcuts, entry.path] } }
+    })
+  }
+
+  async function load(next = path.value) {
+    if (!active() || !settings.value) return
+    const sequence = ++listSequence
+    if (next !== path.value) {
+      path.value = next
+      entries.value = []
+      filter.value = ''
+    }
+    loading.value = true
+    listError.value = ''
+    try {
+      const result = await api.list(next)
+      if (sequence !== listSequence) return
+      entries.value = result.entries
+    } catch (reason) {
+      if (sequence === listSequence) listError.value = messageOf(reason)
+    } finally {
+      if (sequence === listSequence) loading.value = false
+    }
+  }
+
+  function changeSort(key: SortKey) {
+    sort.value = { key, descending: sort.value.key === key ? !sort.value.descending : key === 'date' }
+  }
+
+  async function openDetails(entry: Entry) {
+    const panel = reactive<Details>({ kind: 'details', entry, loading: true, error: '' })
+    dialog.value = panel
+    try {
+      panel.entry = await api.info(entry.path)
+    } catch (reason) {
+      panel.error = messageOf(reason)
+    } finally {
+      panel.loading = false
+    }
+  }
+
+  async function loadContent(panel: Preview | Editor) {
+    const limits = settings.value?.preferences
+    if (!limits) return
+    const intent = panel.kind === 'preview' ? 'preview' : panel.asText ? 'edit-as-text' : 'edit'
+    panel.gated = false
+    panel.error = ''
+    if (routeEntry(panel.entry, intent, limits).kind === 'details') {
+      panel.error = '此文件超出当前的在线预览或编辑上限，可以下载后打开。'
+      return
+    }
+    if (panel.kind === 'preview' && panel.entry.preview !== 'text') return
+    panel.loading = true
+    try {
+      const result = await api.text(panel.entry.path, panel.kind === 'editor' && panel.asText)
+      const limit = textLimit((settings.value?.preferences ?? limits).maxBytes)
+      if (new Blob([result.text]).size > limit) {
+        throw new Error(`此文件超出 ${formatSize(limit)} 的文本上限，可以下载后打开。`)
+      }
+      panel.text = result.text
+      if (panel.kind === 'editor') {
+        panel.savedText = result.text
+        panel.version = result.version
+      }
+    } catch (reason) {
+      panel.error = messageOf(reason)
+    } finally {
+      panel.loading = false
+    }
+  }
+
+  function confirmOpen() {
+    const panel = dialog.value
+    if ((panel?.kind === 'preview' || panel?.kind === 'editor') && panel.gated) void loadContent(panel)
+  }
+
+  async function mediaFailed() {
+    const panel = dialog.value
+    if (panel?.kind !== 'preview' || panel.error) return
+    try {
+      await api.session()
+      panel.error = '无法播放或显示这个文件。可以下载后用本地应用打开。'
+    } catch (reason) {
+      panel.error = messageOf(reason)
+    }
+  }
+
+  function openEntry(entry: Entry, intent: OpenIntent = 'open') {
+    const limits = settings.value?.preferences
+    if (!limits) return
+    const route = routeEntry(entry, intent, limits)
+    if (route.kind === 'directory') void load(entry.path)
+    else if (route.kind === 'details') void openDetails(entry)
+    else if (route.kind === 'preview' || route.kind === 'editor') {
+      const base = { entry, gated: route.gated, text: '', loading: false, error: '' }
+      const panel = route.kind === 'preview' ? reactive<Preview>({ ...base, kind: 'preview', page: 0 })
+        : reactive<Editor>({ ...base, kind: 'editor', asText: intent === 'edit-as-text', savedText: '', version: null, saving: false, discard: false })
+      dialog.value = panel
+      if (!panel.gated) void loadContent(panel)
+    }
+  }
+
+  async function saveEditor() {
+    const panel = dialog.value
+    const limits = settings.value?.preferences
+    if (!limits || panel?.kind !== 'editor' || panel.saving || panel.discard || panel.version === null || !hasChanges(panel)) return
+    const size = new Blob([panel.text]).size
+    const limit = textLimit(limits.maxBytes)
+    if (size > limit) { panel.error = `文本不能超过 ${formatSize(limit)}。请缩短内容后重试。`; return }
+    panel.saving = true
+    panel.error = ''
+    const submitted = panel.text
+    try {
+      const { version, ...entry } = await api.save(panel.entry.path, submitted, panel.version, panel.asText)
+      panel.entry = entry
+      panel.savedText = submitted
+      panel.version = version
+      if (dialog.value === panel) {
+        flash('文件已保存。')
+        void load()
+      }
+    } catch (reason) {
+      panel.error = reason instanceof ApiError && reason.status === 409
+        ? '文件已有更新，未覆盖服务器版本。请复制当前编辑内容后重新打开文件。' : messageOf(reason)
+    } finally {
+      panel.saving = false
+    }
+  }
+
+  function startOperation(mode: Operation, entry?: Entry) {
+    dialog.value = reactive<OperationForm>({ kind: 'operation', mode, entry, pending: false, error: '', value: mode === 'rename' ? entry?.name ?? '' : entry?.path ?? '' })
+  }
+
+  async function submitOperation() {
+    const panel = dialog.value
+    if (panel?.kind !== 'operation' || panel.pending) return
+    const form = panel.mode
+    const targetIsPath = form === 'move' || form === 'copy'
+    const value = panel.value
+    panel.error = (targetIsPath ? validatePath : validateName)(value)
+    if (panel.error) return
+    const entry = panel.entry
+    const destination = targetIsPath ? value : joinPath(entry ? parentPath(entry.path) : path.value, value)
+    if (entry && destination === entry.path) { panel.error = '请输入不同于原位置的名称或路径。'; return }
+    if (entry?.kind === 'directory' && destination.startsWith(`${entry.path}/`)) { panel.error = '不能将文件夹放进它自己的子目录。'; return }
+    panel.pending = true
+    try {
+      const result = form === 'new-folder' || form === 'new-file' ? await api.create(destination, form === 'new-folder' ? 'directory' : 'file')
+        : form === 'copy' ? await api.copy(entry!.path, destination) : await api.move(entry!.path, destination)
+      if (dialog.value !== panel) return
+      dialog.value = null
+      flash(`${operationLabel[form]}成功：${result.name}`)
+      void load()
+    } catch (reason) {
+      panel.error = reason instanceof ApiError && reason.status === 409 ? `目标已存在，没有覆盖原文件。 ${reason.message}` : messageOf(reason)
+    } finally {
+      panel.pending = false
+    }
+  }
+
+  function startDelete(entry: Entry) {
+    dialog.value = reactive<DeleteForm>({ kind: 'delete', entry, pending: false, error: '' })
+  }
+
+  async function confirmDelete() {
+    const panel = dialog.value
+    if (panel?.kind !== 'delete' || panel.pending) return
+    panel.pending = true
+    panel.error = ''
+    try {
+      await api.remove(panel.entry.path)
+      if (dialog.value !== panel) return
+      dialog.value = null
+      flash(`已删除：${panel.entry.name}`)
+      void load()
+    } catch (reason) {
+      panel.error = messageOf(reason)
+    } finally {
+      panel.pending = false
+    }
+  }
+
+  function closeDialog(discard = false) {
+    if (dialogBusy.value) return
+    const panel = dialog.value
+    if (panel?.kind === 'editor' && !discard && hasChanges(panel)) {
+      panel.discard = true
+      return
+    }
+    dialog.value = null
+  }
+
+  async function uploadFiles(files: File[]) {
+    if (!files.length || upload.value || !active()) return
+    const folder = path.value
+    const revision = sessionRevision
+    uploadFailures.value = []
+    upload.value = { total: files.length, done: 0, name: files[0].name }
+    let successes = 0
+    for (const file of files) {
+      if (revision !== sessionRevision) return
+      upload.value.name = file.name
+      try {
+        const problem = validateName(file.name)
+        if (problem) throw new Error(problem)
+        await api.upload(joinPath(folder, file.name), file)
+        successes++
+      } catch (reason) {
+        if (revision !== sessionRevision) return
+        uploadFailures.value.push(`${file.name}：${messageOf(reason)}`)
+      }
+      if (revision !== sessionRevision) return
+      upload.value.done++
+    }
+    upload.value = null
+    if (successes) flash(`已上传 ${successes} 个文件。`)
+    if (folder === path.value) void load()
+  }
+
+  async function download(entry: Entry) {
+    if (entry.kind !== 'file' || downloading.value) return
+    const revision = sessionRevision
+    downloading.value = true
+    try {
+      const file = await api.info(entry.path)
+      if (revision !== sessionRevision) return
+      if (file.kind !== 'file') throw new Error('该项目已不是普通文件，无法下载。')
+      const link = document.createElement('a')
+      link.href = pathUrl('download', file.path)
+      link.download = file.name
+      link.hidden = true
+      document.body.append(link)
+      link.click()
+      link.remove()
+    } catch (reason) {
+      if (revision === sessionRevision) {
+        const panel = dialog.value
+        if ((panel?.kind === 'preview' || panel?.kind === 'details' || panel?.kind === 'editor') && panel.entry.path === entry.path) {
+          panel.error = messageOf(reason)
+        } else {
+          flash(messageOf(reason), true)
+        }
+      }
+    } finally {
+      if (revision === sessionRevision) downloading.value = false
+    }
+  }
+
+  function preventUnload(event: BeforeUnloadEvent) { event.preventDefault(); event.returnValue = true }
+  watch(dirty, value => {
+    if (value) window.addEventListener('beforeunload', preventUnload)
+    else window.removeEventListener('beforeunload', preventUnload)
+  }, { flush: 'sync' })
+
+  onMounted(async () => {
+    setUnauthorizedHandler(() => { if (active()) endSession(true) })
+    try {
+      await api.session(false)
+      beginSession()
+    } catch (reason) {
+      session.value = 'login'
+      if (!(reason instanceof ApiError && reason.status === 401)) loginError.value = messageOf(reason)
+    }
+  })
+  onUnmounted(() => {
+    setUnauthorizedHandler()
+    window.removeEventListener('beforeunload', preventUnload)
+    if (timer) clearTimeout(timer)
+  })
+
+  return {
+    session, token, loginBusy, loginError, loginNotice, logoutBusy, path, entries, loading, listError, filter,
+    settings, settingsLoading, settingsError, settingsSaving, loadSettings, updateSettings, addShortcut,
+    sort, crumbs, visibleEntries, directoryCount, dialog, dialogBusy, dirty, upload, uploadFailures, downloading, toast,
+    connect, disconnect, load, changeSort, openEntry, openDetails, confirmOpen, mediaFailed, saveEditor, startOperation, submitOperation,
+    startDelete, confirmDelete, closeDialog, uploadFiles, download, flash,
+  }
+}

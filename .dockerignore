@@ -1,0 +1,22 @@
+**
+!Dockerfile
+!package.json
+!pnpm-lock.yaml
+!index.html
+!tsconfig.json
+!vite.config.ts
+!src/
+!src/**
+!src-api/
+!src-api/Cargo.toml
+!src-api/Cargo.lock
+!src-api/src/
+!src-api/src/**
+!src-api/tests/
+!src-api/tests/**
+
+# Keep instance data and credentials out of the build context.
+/config/
+/data/
+/.env
+/.env.*

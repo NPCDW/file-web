@@ -1,11 +1,18 @@
 services:
   file-web:
-    image: npcdw/file-web
-    container_name: file-web
+    image: npcdw/file-web:latest
     restart: unless-stopped
+    user: "${FILE_WEB_UID:-10001}:${FILE_WEB_GID:-10001}"
+    ports:
+      - "127.0.0.1:${FILE_WEB_HOST_PORT:-8080}:8080"
     volumes:
-      - "./data:/data"
+      - "${FILE_WEB_DATA:-./data}:/data"
+      - "./config:/app/config"
     environment:
-      TZ: 'Asia/Shanghai'
-      LANG: 'C.UTF-8'
-      LC_ALL: 'C.UTF-8'
+      - FILE_WEB_ROOT
+      - FILE_WEB_UI
+      - FILE_WEB_TOKEN
+      - FILE_WEB_SECURE_COOKIE
+      - FILE_WEB_UPLOAD_LIMIT
+      - LANG=C.UTF-8
+      - TZ=Asia/Shanghai

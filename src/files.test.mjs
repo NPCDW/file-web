@@ -1,0 +1,133 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { MIB, TEXT_LIMIT, canCopy, canEdit, canEditAsText, canPreview, previewPage, routeEntry, validateName, validatePath } from './files.ts'
+import { api, ApiError } from './api.ts'
+import { parseMib } from './preferences.ts'
+
+test('all preview pages reconstruct the source without cutting Unicode characters', () => {
+  const prefix = '中'.repeat(256 * 1024 - 1)
+  const source = `${prefix}🙂尾`
+  const first = previewPage(source, 0)
+  const next = previewPage(source, 1)
+  assert.equal(first.text, `${prefix}🙂`)
+  assert.equal(next.text, '尾')
+  assert.equal(first.hasNext, true)
+  assert.equal(next.hasNext, false)
+})
+
+const file = (overrides = {}) => ({
+  path: 'test.txt', name: 'test.txt', kind: 'file', size: 24, modifiedAt: 0,
+  permissions: '644', mime: 'text/plain', preview: 'text', editable: true, ...overrides,
+})
+
+for (const [size, gated] of [[MIB - 1, false], [MIB, true], [MIB + 1, true]]) {
+  test(`editable and preview-only entries stay on their chosen surfaces at ${size} bytes`, () => {
+    const entry = file({ size })
+    const previewOnly = file({ size, editable: false })
+    assert.deepEqual(routeEntry(entry), { kind: 'editor', gated })
+    assert.deepEqual(routeEntry(entry, 'preview'), { kind: 'preview', gated })
+    assert.deepEqual(routeEntry(entry, 'edit'), { kind: 'editor', gated })
+    assert.deepEqual(routeEntry(previewOnly), { kind: 'preview', gated })
+    assert.deepEqual(routeEntry(previewOnly, 'edit'), { kind: 'details' })
+  })
+}
+
+test('unsupported, special and oversized text entries stay in details even for explicit requests', () => {
+  for (const entry of [file({ preview: null, editable: false }), file({ kind: 'symlink' }), file({ kind: 'other' }), file({ size: TEXT_LIMIT + 1 })]) {
+    assert.deepEqual(routeEntry(entry), { kind: 'details' })
+    assert.deepEqual(routeEntry(entry, 'preview'), { kind: 'details' })
+    assert.deepEqual(routeEntry(entry, 'edit'), { kind: 'details' })
+    assert.equal(canPreview(entry), false)
+    assert.equal(canEdit(entry), false)
+  }
+  assert.equal(canCopy(file({ kind: 'symlink' })), false)
+  assert.equal(canCopy(file({ kind: 'other' })), false)
+})
+
+test('directories browse normally; supported large media opens a confirmation in preview', () => {
+  const directory = file({ kind: 'directory', size: MIB + 1 })
+  assert.deepEqual(routeEntry(directory), { kind: 'directory' })
+  assert.deepEqual(routeEntry(directory, 'preview'), { kind: 'details' })
+  for (const preview of ['image', 'video', 'audio']) {
+    const media = file({ preview, editable: false, size: 40 * MIB })
+    assert.deepEqual(routeEntry(media), { kind: 'preview', gated: true })
+    assert.deepEqual(routeEntry(media, 'preview'), { kind: 'preview', gated: true })
+    assert.deepEqual(routeEntry(media, 'edit'), { kind: 'details' })
+  }
+})
+
+test('threshold is inclusive and hard limits take precedence for default and explicit routes', () => {
+  const limits = { maxBytes: 2 * MIB, autoBytes: MIB / 2 }
+  const blocked = { kind: 'details' }
+  assert.deepEqual(routeEntry(file({ size: limits.autoBytes - 1 }), 'open', limits), { kind: 'editor', gated: false })
+  assert.deepEqual(routeEntry(file({ size: limits.autoBytes }), 'open', limits), { kind: 'editor', gated: true })
+  assert.deepEqual(routeEntry(file({ size: limits.maxBytes }), 'edit', limits), { kind: 'editor', gated: true })
+  assert.deepEqual(routeEntry(file({ size: limits.maxBytes + 1 }), 'edit', limits), blocked)
+  const image = file({ size: limits.maxBytes + 1, preview: 'image', editable: false })
+  assert.deepEqual(routeEntry(image, 'open', limits), blocked)
+  assert.deepEqual(routeEntry(image, 'preview', limits), blocked)
+  assert.deepEqual(routeEntry(file({ size: 0 }), 'open', { maxBytes: 0, autoBytes: 0 }), { kind: 'editor', gated: true })
+  assert.deepEqual(routeEntry(file({ size: 1 }), 'open', { maxBytes: 0, autoBytes: 0 }), blocked)
+  assert.equal(canEdit(file({ size: TEXT_LIMIT }), 64 * MIB), true)
+  assert.equal(canEdit(file({ size: TEXT_LIMIT + 1 }), 64 * MIB), false)
+})
+
+test('only explicit text-edit intent opens an unknown regular file in the editor', () => {
+  const unknown = file({ mime: null, preview: null, editable: false })
+  assert.equal(canEditAsText(unknown), true)
+  assert.equal(canEditAsText({ ...unknown, kind: 'symlink' }), false)
+  assert.equal(canEditAsText({ ...unknown, size: TEXT_LIMIT + 1 }), false)
+  assert.equal(canEditAsText({ ...unknown, mime: 'text/plain' }), false)
+  assert.equal(canEditAsText(unknown, unknown.size - 1), false)
+  assert.deepEqual(routeEntry(unknown), { kind: 'details' })
+  assert.deepEqual(routeEntry(unknown, 'edit'), { kind: 'details' })
+  assert.deepEqual(routeEntry(unknown, 'edit-as-text'), { kind: 'editor', gated: false })
+  assert.deepEqual(routeEntry({ ...unknown, size: MIB }, 'edit-as-text'), { kind: 'editor', gated: true })
+  assert.deepEqual(routeEntry({ ...unknown, size: TEXT_LIMIT + 1 }, 'edit-as-text'), { kind: 'details' })
+})
+
+test('settings accept fractional MiB, zero and whole byte equivalents', () => {
+  assert.equal(parseMib('0'), 0)
+  assert.equal(parseMib('0.5'), MIB / 2)
+  assert.equal(parseMib(String(1 / MIB)), 1)
+  for (const invalid of ['', '-1', 'NaN', 'Infinity', '1e20']) assert.equal(parseMib(invalid), undefined)
+})
+
+test('settings use authenticated GET and a partial JSON PATCH preserving null and omitting untouched fields', async t => {
+  const initial = {
+    root: '/data', webRoot: 'dist', bind: '127.0.0.1:8080', secureCookies: true, uploadLimit: 1024 * MIB,
+    preferences: { maxBytes: MIB, autoBytes: 2 * MIB, shortcuts: ['资料/草稿'], layout: 'list' },
+    overridden: ['root'], pendingRestart: false,
+  }
+  const updated = { ...initial, preferences: { ...initial.preferences, maxBytes: null, layout: 'grid' }, pendingRestart: true }
+  const changes = { token: 't'.repeat(32), preferences: { maxBytes: null, layout: 'grid' } }
+  const fetch = t.mock.method(globalThis, 'fetch', async (url, init) => {
+    assert.equal(url, '/api/settings')
+    assert.equal(init.credentials, 'same-origin')
+    assert.equal(init.headers.get('X-File-Web'), '1')
+    if ((init.method ?? 'GET') === 'GET') return Response.json(initial)
+    assert.equal(init.method, 'PATCH')
+    assert.equal(init.headers.get('Content-Type'), 'application/json')
+    assert.deepEqual(JSON.parse(init.body), changes)
+    return Response.json(updated)
+  })
+  assert.deepEqual(await api.settings(), initial)
+  assert.deepEqual(await api.patchSettings(changes), updated)
+  assert.equal(fetch.mock.callCount(), 2)
+})
+
+test('failed settings requests report server errors and can be retried', async t => {
+  const failure = Response.json({ error: '设置暂不可用。' }, { status: 503 })
+  const restored = { preferences: { layout: 'compact' } }
+  let attempts = 0
+  t.mock.method(globalThis, 'fetch', async () => ++attempts === 1 ? failure : Response.json(restored))
+  await assert.rejects(api.settings(), reason => reason instanceof ApiError && reason.status === 503 && reason.message.includes('设置暂不可用。'))
+  assert.deepEqual(await api.settings(), restored)
+})
+
+test('path checks reject separators in names and traversal or empty path segments', () => {
+  for (const path of ['', '.', '..', '/file', 'a//b', 'a/./b', 'a/../b', 'a\\b', 'a\0b', 'folder/']) assert.ok(validatePath(path), path)
+  assert.equal(validatePath('资料/记录 #1.txt'), '')
+  assert.ok(validateName('资料/记录.txt'))
+  assert.equal(validateName('记录 #1.txt'), '')
+})

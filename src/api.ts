@@ -1,0 +1,116 @@
+import type { Preferences } from './preferences'
+
+export type StartupSettings = {
+  root: string
+  webRoot: string
+  bind: string
+  secureCookies: boolean
+  uploadLimit: number
+}
+export type StartupField = keyof StartupSettings | 'token'
+export type Settings = StartupSettings & {
+  preferences: Preferences
+  overridden: StartupField[]
+  pendingRestart: boolean
+}
+export type SettingsPatch = Partial<StartupSettings & { token: string; preferences: Partial<Preferences> }>
+
+export interface Entry {
+  path: string
+  name: string
+  kind: 'file' | 'directory' | 'symlink' | 'other'
+  size: number
+  modifiedAt: number
+  permissions: string
+  mime: string | null
+  preview: 'text' | 'image' | 'audio' | 'video' | null
+  editable: boolean
+}
+
+interface Listing { directory: Entry; entries: Entry[] }
+interface TextFile { text: string; version: string }
+
+export class ApiError extends Error {
+  readonly status: number
+
+  constructor(status: number, message: string) {
+    super(message)
+    this.status = status
+  }
+}
+
+let authEpoch = 0
+let onUnauthorized: (() => void) | undefined
+export function setUnauthorizedHandler(handler?: () => void) { onUnauthorized = handler }
+export function renewAuthEpoch() { authEpoch++ }
+
+const errors: Record<number, string> = {
+  400: '请求参数不正确，请检查名称或路径。',
+  401: '会话无效，请重新登录。',
+  403: '没有权限执行此操作。',
+  404: '找不到该文件或目录，可能已被移动或删除。',
+  409: '目标已存在或文件已被更改。',
+  413: '文件超出服务器允许的大小。',
+  415: '服务器不支持这种文件格式。',
+  422: '服务器无法处理此文件或路径。',
+  500: '服务器遇到了问题，请稍后重试。',
+  502: '无法连接到文件服务。',
+  503: '文件服务暂不可用，请稍后重试。',
+}
+
+async function request<T>(url: string, init: RequestInit = {}, notifyUnauthorized = true): Promise<T> {
+  const epoch = authEpoch
+  const headers = new Headers(init.headers)
+  headers.set('X-File-Web', '1')
+  headers.set('Accept', 'application/json')
+  let response: Response
+  try {
+    response = await fetch(url, { ...init, headers, credentials: 'same-origin', cache: 'no-store' })
+  } catch {
+    throw new ApiError(0, '无法连接到文件服务，请检查网络连接后重试。')
+  }
+  if (!response.ok) {
+    if (response.status === 401 && notifyUnauthorized && epoch === authEpoch) onUnauthorized?.()
+    const data = await response.json().catch(() => null)
+    const detail = typeof data?.error === 'string' ? data.error : ''
+    const reason = errors[response.status] ?? `请求失败（HTTP ${response.status}）。`
+    throw new ApiError(response.status, detail && detail !== reason ? `${reason} ${detail}` : reason)
+  }
+  if (response.status === 204) return undefined as T
+  try {
+    return await response.json() as T
+  } catch {
+    throw new ApiError(response.status, '文件服务返回了无法识别的响应。')
+  }
+}
+
+function json(method: 'POST' | 'PUT' | 'PATCH', body: object): RequestInit {
+  return { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
+}
+
+export function pathUrl(endpoint: 'list' | 'info' | 'text' | 'entry' | 'upload' | 'media' | 'download', path: string) {
+  return `/api/${endpoint}?${new URLSearchParams({ path })}`
+}
+
+export const api = {
+  session: (notifyUnauthorized = true) => request<void>('/api/session', {}, notifyUnauthorized),
+  login: (token: string) => request<void>('/api/login', {
+    method: 'POST', headers: { Authorization: `Bearer ${token}` },
+  }, false),
+  logout: () => request<void>('/api/logout', { method: 'POST' }),
+  settings: () => request<Settings>('/api/settings'),
+  patchSettings: (changes: SettingsPatch) => request<Settings>('/api/settings', json('PATCH', changes)),
+  list: (path: string) => request<Listing>(pathUrl('list', path)),
+  info: (path: string) => request<Entry>(pathUrl('info', path)),
+  text: (path: string, asText = false) => request<TextFile>(pathUrl('text', path) + (asText ? '&asText=true' : '')),
+  save: (path: string, text: string, version: string, asText = false) => request<Entry & { version: string }>('/api/text', json('PUT', { path, text, version, asText })),
+  create: (path: string, kind: 'file' | 'directory') => request<Entry>('/api/create', json('POST', { path, kind })),
+  move: (source: string, destination: string) => request<Entry>('/api/move', json('POST', { source, destination })),
+  copy: (source: string, destination: string) => request<Entry>('/api/copy', json('POST', { source, destination })),
+  remove: (path: string) => request<void>(pathUrl('entry', path), { method: 'DELETE' }),
+  upload: (path: string, file: File) => request<Entry>(pathUrl('upload', path), { method: 'POST', body: file }),
+}
+
+export function messageOf(reason: unknown) {
+  return reason instanceof Error ? reason.message : '操作未完成，请重试。'
+}

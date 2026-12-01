@@ -1,0 +1,444 @@
+<script setup lang="ts">
+import { computed, defineAsyncComponent, defineComponent, h, nextTick, ref, watch } from 'vue'
+import {
+  AlertCircle, ArrowDown, ArrowRight, ArrowUp, ArrowUpDown, Check, ChevronDown, ChevronRight, CircleHelp, Download,
+  Eye, EyeOff, FilePlus2, Folder, FolderOpen, FolderPlus, HardDrive, Home, Info, KeyRound, LayoutGrid, List,
+  ListTree, LoaderCircle, LockKeyhole, LogOut, Pencil, Plus, RefreshCw, Save, Search, Settings, ShieldCheck, Trash2, Upload, X,
+} from 'lucide-vue-next'
+import { messageOf, pathUrl } from './api'
+import type { Entry } from './api'
+import { canEdit, canEditAsText, canPreview, formatDate, formatSize, parentPath, previewPage, textLimit, typeLabel } from './files'
+import type { OpenIntent } from './files'
+import { layoutLabels } from './preferences'
+import type { Layout } from './preferences'
+import { operationLabel, useWorkspace } from './useWorkspace'
+import type { Operation, SortKey } from './useWorkspace'
+import DialogFrame from './components/DialogFrame.vue'
+import EntryActions from './components/EntryActions.vue'
+import FileIcon from './components/FileIcon.vue'
+import WorkspaceSettings from './components/WorkspaceSettings.vue'
+
+const {
+  session, token, loginBusy, loginError, loginNotice, logoutBusy, path, entries, loading, listError, filter,
+  settings, settingsLoading, settingsError, settingsSaving, loadSettings, updateSettings, addShortcut,
+  sort, crumbs, visibleEntries, directoryCount, dialog, dialogBusy, dirty, upload, uploadFailures, downloading, toast,
+  connect, disconnect, load, changeSort, openEntry, openDetails, confirmOpen, mediaFailed, saveEditor, startOperation, submitOperation,
+  startDelete, confirmDelete, closeDialog, uploadFiles, download, flash,
+} = useWorkspace()
+
+const showToken = ref(false)
+const input = ref<HTMLInputElement>()
+const loginField = ref<HTMLInputElement>()
+const dialogInput = ref<HTMLInputElement>()
+const mainContent = ref<HTMLElement>()
+const showSettings = ref(false)
+const dialogFullscreen = ref(false)
+const fullscreenable = computed(() => dialog.value?.kind === 'preview' || dialog.value?.kind === 'editor')
+const preferences = computed(() => settings.value?.preferences)
+const layouts = [
+  { key: 'list', icon: List }, { key: 'compact', icon: ListTree }, { key: 'grid', icon: LayoutGrid },
+] as const
+const isPreviewable = (entry: Entry) => canPreview(entry, preferences.value?.maxBytes)
+const isEditable = (entry: Entry) => canEdit(entry, preferences.value?.maxBytes)
+const isEditableAsText = (entry: Entry) => canEditAsText(entry, preferences.value?.maxBytes)
+const menu = ref<{ kind: 'create' } | { kind: 'entry'; path: string } | null>(null)
+let menuTrigger: HTMLElement | null = null
+const directoryName = computed(() => crumbs.value.at(-1)?.name ?? '我的文件')
+const columns: { key: SortKey; label: string }[] = [
+  { key: 'name', label: '名称' }, { key: 'type', label: '类型' }, { key: 'size', label: '大小' }, { key: 'date', label: '修改时间' },
+]
+const dialogTitle = computed(() => {
+  const item = dialog.value
+  if (item?.kind === 'details') return '详细信息'
+  if (item?.kind === 'preview') return '文件预览'
+  if (item?.kind === 'editor') return item.asText ? '作为文本文件编辑' : '编辑文本'
+  if (item?.kind === 'delete') return item.entry.kind === 'directory' ? '删除文件夹？' : '删除此项目？'
+  return item?.kind === 'operation' ? operationLabel[item.mode] : ''
+})
+const textPreview = computed(() => {
+  const item = dialog.value
+  return item?.kind === 'preview' ? previewPage(item.text, item.page) : null
+})
+const targetIsPath = computed(() => dialog.value?.kind === 'operation' && (dialog.value.mode === 'move' || dialog.value.mode === 'copy'))
+const editorNotice = (text: string, error = false) => defineComponent({
+  render: () => h('p', { class: error ? 'notice notice-error' : 'dialog-loading', role: error ? 'alert' : 'status' }, text),
+})
+const CodeEditor = defineAsyncComponent({
+  loader: () => import('./components/CodeEditor.vue'),
+  loadingComponent: editorNotice('正在加载 Monaco 编辑器…'),
+  errorComponent: editorNotice('未能加载编辑器。请检查网络连接，然后刷新页面重试。', true),
+  delay: 100,
+})
+
+function toggleMenu(event: MouseEvent, next: NonNullable<typeof menu.value>) {
+  const current = menu.value
+  if (current?.kind === next.kind && (next.kind === 'create' || (current.kind === 'entry' && current.path === next.path))) {
+    dismissMenu()
+    return
+  }
+  menuTrigger = event.currentTarget as HTMLElement
+  menu.value = next
+}
+function dismissMenu(restore = false) {
+  if (restore) menuTrigger?.focus({ preventScroll: true })
+  menu.value = null
+  menuTrigger = null
+}
+function runAction(action: () => void) {
+  dismissMenu(true)
+  action()
+}
+function onWorkspaceKey(event: KeyboardEvent) {
+  if (menu.value && event.key === 'Escape') { event.preventDefault(); dismissMenu(true) }
+}
+function dialogShortcut(event: KeyboardEvent) {
+  if (dialog.value?.kind === 'editor' && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+    event.preventDefault()
+    event.stopPropagation()
+    void saveEditor()
+  }
+}
+function fileSelection(event: Event) {
+  const field = event.target as HTMLInputElement
+  void uploadFiles(Array.from(field.files ?? []))
+  field.value = ''
+}
+function sortDirection(key: SortKey) {
+  return sort.value.key === key ? (sort.value.descending ? 'descending' : 'ascending') : undefined
+}
+async function setLayout(layout: Layout) {
+  dismissMenu()
+  if (settingsSaving.value || preferences.value?.layout === layout) return
+  try {
+    await updateSettings({ preferences: { layout } })
+    flash('文件排列已保存。')
+  } catch (reason) {
+    if (session.value === 'active') flash(`未能保存文件排列。${messageOf(reason)}`, true)
+  }
+}
+function selectSort(event: Event) {
+  const key = (event.target as HTMLSelectElement).value as SortKey
+  if (key !== sort.value.key) changeSort(key)
+}
+async function switchPage(settings: boolean) {
+  showSettings.value = settings
+  await nextTick()
+  mainContent.value?.focus()
+}
+function browse(target: string) {
+  if (showSettings.value) void switchPage(false)
+  void load(target)
+}
+function entryActions(entry: Entry) {
+  return {
+    entry, expanded: menu.value?.kind === 'entry' && menu.value.path === entry.path,
+    previewable: isPreviewable(entry), editable: isEditable(entry), downloading: downloading.value,
+    onToggle: (event: MouseEvent) => toggleMenu(event, { kind: 'entry', path: entry.path }),
+    onOpen: (intent: OpenIntent) => runAction(() => openEntry(entry, intent)),
+    onDetails: () => runAction(() => { void openDetails(entry) }),
+    onOperation: (mode: Operation) => runAction(() => startOperation(mode, entry)),
+    onDownload: () => runAction(() => { void download(entry) }),
+    onRemove: () => runAction(() => startDelete(entry)),
+  }
+}
+function detailLimit(entry: Entry) {
+  const maxBytes = preferences.value?.maxBytes ?? null
+  return entry.preview === 'audio' || entry.preview === 'video' || entry.preview === 'image'
+    ? maxBytes ?? Infinity : textLimit(maxBytes)
+}
+watch([path, filter, session], () => dismissMenu())
+watch(fullscreenable, value => { if (!value) dialogFullscreen.value = false })
+watch(session, async value => {
+  showToken.value = false
+  if (value === 'login') {
+    showSettings.value = false
+    await nextTick()
+    loginField.value?.focus()
+  }
+})
+watch(() => dialog.value?.kind, async value => {
+  if (value !== 'operation') return
+  await nextTick()
+  dialogInput.value?.focus()
+  dialogInput.value?.select()
+})
+</script>
+
+<template>
+  <main v-if="session === 'checking'" class="boot" aria-busy="true" role="status">
+    <span class="brand-mark"><FolderOpen :size="25" /></span>
+    <span>正在连接文件工作台…</span>
+  </main>
+
+  <main v-else-if="session === 'login'" class="login-screen">
+    <div class="login-brand brand"><span class="brand-mark"><FolderOpen :size="22" /></span><span><strong>栖格文件</strong><small>文件工作台</small></span></div>
+    <div class="login-layout">
+      <section class="login-feature" aria-label="工作台介绍">
+        <div class="feature-content">
+          <span class="feature-tag"><Folder :size="15" /> 专属文件空间</span>
+          <h1>文件，自有条理。</h1>
+          <p>浏览、整理和编辑服务器上的文件，<br />不必离开浏览器。</p>
+        </div>
+        <div class="feature-art" aria-hidden="true">
+          <div class="art-orbit art-orbit-one"></div><div class="art-orbit art-orbit-two"></div>
+          <div class="art-card art-card-back"></div>
+          <div class="art-card art-card-main"><FolderOpen :size="63" :stroke-width="1.25" /></div>
+          <div class="art-card art-card-lock"><LockKeyhole :size="23" :stroke-width="1.8" /></div>
+        </div>
+        <span class="feature-footer">文件预览 <i></i> 在线编辑 <i></i> 安全会话</span>
+      </section>
+      <section class="login-card" aria-labelledby="login-title">
+        <span class="login-key"><KeyRound :size="23" /></span>
+        <h2 id="login-title">登录工作台</h2>
+        <p>输入访问令牌以连接到文件服务。</p>
+        <form class="login-form" @submit.prevent="connect">
+          <p v-if="loginNotice" class="notice notice-info" role="status">{{ loginNotice }}</p>
+          <label for="access-token">访问令牌</label>
+          <div class="token-input">
+            <input id="access-token" ref="loginField" v-model="token" :type="showToken ? 'text' : 'password'" placeholder="请输入 Bearer Token" required autocomplete="off" spellcheck="false" :disabled="loginBusy" :aria-describedby="loginError ? 'login-error' : undefined" />
+            <button type="button" class="icon-button" :aria-label="showToken ? '隐藏访问令牌' : '显示访问令牌'" :aria-pressed="showToken" @click="showToken = !showToken"><EyeOff v-if="showToken" :size="18" /><Eye v-else :size="18" /></button>
+          </div>
+          <p id="login-error" v-if="loginError" class="notice notice-error" role="alert">{{ loginError }}</p>
+          <button type="submit" class="button button-primary login-submit" :disabled="loginBusy || !token.trim()">
+            <LoaderCircle v-if="loginBusy" class="spin" :size="18" />{{ loginBusy ? '正在登录…' : '登录' }}<ArrowRight v-if="!loginBusy" :size="18" />
+          </button>
+        </form>
+        <div class="login-security"><ShieldCheck :size="16" /> 令牌仅用于登录，不会保存在浏览器存储中。</div>
+      </section>
+    </div>
+  </main>
+
+  <main v-else-if="!settings || !preferences" class="boot" :aria-busy="settingsLoading">
+    <span class="brand-mark"><FolderOpen :size="25" /></span>
+    <template v-if="settingsError">
+      <h1>未能加载设置</h1>
+      <p class="notice notice-error" role="alert"><AlertCircle :size="18" />{{ settingsError }}</p>
+      <div class="state-actions">
+        <button type="button" class="button button-soft" @click="loadSettings"><RefreshCw :size="16" />重试</button>
+        <button type="button" class="button button-white" :disabled="logoutBusy" @click="disconnect">{{ logoutBusy ? '正在退出…' : '退出登录' }}</button>
+      </div>
+    </template>
+    <span v-else role="status">正在加载工作台设置…</span>
+  </main>
+
+  <div v-else class="workspace" @click="dismissMenu()" @keydown="onWorkspaceKey">
+    <a class="skip-link" href="#main-content">跳转到{{ showSettings ? '设置' : '文件列表' }}</a>
+    <aside class="sidebar" aria-label="工作区侧栏">
+      <div class="brand"><span class="brand-mark"><FolderOpen :size="22" /></span><span><strong>栖格文件</strong><small>文件工作台</small></span></div>
+      <nav aria-label="工作区导航" class="side-navigation">
+        <p class="nav-label">工作区</p>
+        <button class="side-link" :class="{ 'side-primary': !showSettings }" type="button" :aria-current="showSettings || path ? undefined : 'page'" @click="browse('')"><HardDrive :size="18" /><span>我的文件</span><ChevronRight :size="15" class="side-arrow" /></button>
+        <template v-if="preferences.shortcuts.length">
+          <p class="nav-label shortcut-label">快捷目录</p>
+          <button v-for="target in preferences.shortcuts" :key="target" class="side-link" type="button" :class="{ 'active-shortcut': !showSettings && path === target }" :aria-current="!showSettings && path === target ? 'page' : undefined" :title="target" @click="browse(target)"><Folder :size="17" /><span>{{ target.split('/').at(-1) }}</span></button>
+        </template>
+      </nav>
+      <div class="sidebar-footer">
+        <button type="button" class="side-link" :class="{ 'active-shortcut': showSettings }" :aria-current="showSettings ? 'page' : undefined" @click="switchPage(true)"><Settings :size="17" /><span>设置</span></button>
+        <div class="session-card"><span class="session-icon"><ShieldCheck :size="19" /></span><span><strong>安全会话</strong><small><i></i> 已连接</small></span></div>
+        <button type="button" class="side-link logout-button" :disabled="logoutBusy" @click="disconnect"><LogOut :size="17" /><span>{{ logoutBusy ? '正在退出…' : '退出登录' }}</span></button>
+      </div>
+    </aside>
+
+    <div class="workspace-content">
+      <header class="topbar">
+        <div class="topbar-left">
+          <span class="brand-mark mobile-brand" aria-hidden="true"><FolderOpen :size="18" /></span>
+          <nav aria-label="当前位置" class="breadcrumb">
+            <ol>
+              <li><button v-if="showSettings || path" type="button" class="crumb-button" @click="showSettings ? switchPage(false) : load('')"><Home :size="15" aria-hidden="true" />我的文件</button><span v-else aria-current="page"><Home :size="15" aria-hidden="true" />我的文件</span></li>
+              <li v-if="showSettings"><ChevronRight :size="14" class="crumb-separator" aria-hidden="true" /><span aria-current="page">设置</span></li>
+              <li v-for="(crumb, index) in showSettings ? [] : crumbs" :key="crumb.path"><ChevronRight :size="14" class="crumb-separator" aria-hidden="true" />
+                <button v-if="index < crumbs.length - 1" type="button" class="crumb-button" :title="crumb.name" @click="load(crumb.path)">{{ crumb.name }}</button>
+                <span v-else aria-current="page" :title="crumb.name">{{ crumb.name }}</span>
+              </li>
+            </ol>
+          </nav>
+        </div>
+        <span class="online-badge" title="已连接文件服务"><i></i>已连接</span>
+        <button type="button" class="icon-button mobile-settings" title="设置" aria-label="设置" :aria-pressed="showSettings" @click="switchPage(!showSettings)"><Settings :size="18" /></button>
+        <button type="button" class="icon-button mobile-logout" title="退出登录" aria-label="退出登录" :disabled="logoutBusy" @click="disconnect"><LogOut :size="18" /></button>
+      </header>
+
+      <main id="main-content" ref="mainContent" class="content" tabindex="-1">
+        <WorkspaceSettings v-if="showSettings" :path="path" :settings="settings" :saving="settingsSaving" :update-settings="updateSettings" :add-shortcut="addShortcut" @back="switchPage(false)" />
+        <template v-else>
+        <section class="page-intro" aria-labelledby="page-title">
+          <div class="intro-text">
+            <div class="eyebrow"><span></span> 文件管理</div>
+            <h1 id="page-title">{{ directoryName }}</h1>
+            <p>{{ path ? '浏览和管理此目录中的文件。' : '在一个地方浏览、管理和编辑你的文件。' }}</p>
+          </div>
+          <div class="intro-actions">
+            <div class="menu-anchor" @click.stop>
+              <button type="button" class="button button-white" :aria-expanded="menu?.kind === 'create'" :disabled="Boolean(listError)" @click="toggleMenu($event, { kind: 'create' })"><Plus :size="18" />新建<ChevronDown :size="14" class="button-chevron" /></button>
+              <div v-if="menu?.kind === 'create'" class="action-menu create-menu" role="group" aria-label="新建项目">
+                <button type="button" @click="runAction(() => startOperation('new-folder'))"><FolderPlus :size="17" />新建文件夹</button>
+                <button type="button" @click="runAction(() => startOperation('new-file'))"><FilePlus2 :size="17" />新建文件</button>
+              </div>
+            </div>
+            <input ref="input" hidden type="file" multiple @change="fileSelection" />
+            <button type="button" class="button button-primary" :disabled="Boolean(upload || listError)" @click="input?.click()"><Upload :size="18" />上传文件</button>
+          </div>
+        </section>
+
+        <div v-if="upload" class="notice notice-info upload-notice" role="status"><LoaderCircle :size="17" class="spin" /><span>正在上传 {{ upload.done + 1 }} / {{ upload.total }}：<strong>{{ upload.name }}</strong></span><progress :value="upload.done" :max="upload.total" aria-label="文件上传进度" /></div>
+        <section v-if="uploadFailures.length" class="notice notice-error upload-errors" aria-label="上传失败的文件">
+          <div><strong>部分文件上传失败</strong><ul><li v-for="(failure, index) in uploadFailures" :key="index">{{ failure }}</li></ul></div><button type="button" class="icon-button" aria-label="关闭上传错误" @click="uploadFailures = []"><X :size="17" /></button>
+        </section>
+
+        <section class="file-panel" aria-labelledby="list-title" :aria-busy="loading">
+          <header class="list-toolbar">
+            <div class="list-label"><div class="list-symbol"><List :size="19" /></div><h2 id="list-title">文件列表</h2><span class="count">{{ entries.length }} 项</span></div>
+            <div class="list-tools">
+              <label class="search-box"><Search :size="17" aria-hidden="true" /><input v-model="filter" type="search" placeholder="搜索当前目录" aria-label="搜索当前目录" /></label>
+              <div class="layout-switch" role="group" aria-label="文件排列" :aria-busy="settingsSaving">
+                <button v-for="layout in layouts" :key="layout.key" type="button" class="icon-button" :aria-label="`${layoutLabels[layout.key]}视图`" :title="`${layoutLabels[layout.key]}视图`" :aria-pressed="preferences.layout === layout.key" :disabled="settingsSaving" @click="setLayout(layout.key)"><component :is="layout.icon" :size="17" /></button>
+              </div>
+              <button type="button" class="icon-button reload-button" aria-label="刷新列表" title="刷新列表" :disabled="loading" @click="load()"><RefreshCw :size="17" :class="{ spin: loading }" /></button>
+            </div>
+          </header>
+          <div v-if="!listError && visibleEntries.length" class="list-sort" :class="{ 'list-sort-table': preferences.layout === 'list' }">
+            <label for="entry-sort">排序</label>
+            <select id="entry-sort" :value="sort.key" @change="selectSort"><option v-for="column in columns" :key="column.key" :value="column.key">{{ column.label }}</option></select>
+            <button type="button" class="icon-button" :aria-label="sort.descending ? '当前降序，切换为升序' : '当前升序，切换为降序'" :title="sort.descending ? '降序' : '升序'" @click="changeSort(sort.key)"><ArrowDown v-if="sort.descending" :size="16" /><ArrowUp v-else :size="16" /></button>
+          </div>
+          <div v-if="listError" class="list-state" role="alert">
+            <span class="state-icon state-error"><AlertCircle :size="28" /></span><h3>未能加载目录</h3><p>{{ listError }}</p>
+            <div class="state-actions"><button v-if="path" type="button" class="button button-white" @click="load(parentPath(path))">返回上级</button><button type="button" class="button button-soft" @click="load()"><RefreshCw :size="16" />重试</button></div>
+          </div>
+          <div v-else-if="loading && !entries.length" class="list-state" role="status"><LoaderCircle :size="26" class="spin state-loader" /><p>正在读取目录…</p></div>
+          <div v-else-if="!visibleEntries.length" class="list-state">
+            <span class="state-icon"><Search v-if="filter.trim()" :size="30" /><FolderOpen v-else :size="33" :stroke-width="1.65" /></span>
+            <h3>{{ filter.trim() ? '没有匹配的项目' : '这个目录还是空的' }}</h3>
+            <p>{{ filter.trim() ? '请换一个名称搜索，或清除当前筛选。' : '上传你已有的文件，或新建一个文件夹开始整理。' }}</p>
+            <div class="state-actions"><button v-if="filter.trim()" type="button" class="button button-soft" @click="filter = ''">清除筛选</button><button v-else type="button" class="button button-soft" @click="startOperation('new-folder')"><FolderPlus :size="17" />新建文件夹</button></div>
+          </div>
+          <table v-else-if="preferences.layout === 'list'" class="file-table">
+            <colgroup><col class="col-name" /><col class="col-type" /><col class="col-size" /><col class="col-date" /><col class="col-action" /></colgroup>
+            <thead><tr>
+              <th v-for="column in columns" :key="column.key" :class="'cell-' + column.key" scope="col" :aria-sort="sortDirection(column.key)">
+                <button type="button" class="sort-button" @click="changeSort(column.key)">{{ column.label }}<ArrowDown v-if="sort.key === column.key && sort.descending" :size="13" /><ArrowUp v-else-if="sort.key === column.key" :size="13" /><ArrowUpDown v-else :size="12" class="sort-neutral" /></button>
+              </th>
+              <th class="cell-action" scope="col">操作</th>
+            </tr></thead>
+            <tbody>
+              <tr v-for="entry in visibleEntries" :key="entry.path">
+                <td class="cell-name"><button type="button" class="entry-name" :title="entry.name" @click="openEntry(entry)"><FileIcon :entry="entry" /><span>{{ entry.name }}<small class="mobile-file-meta" aria-hidden="true">{{ typeLabel(entry) }}</small></span></button></td>
+                <td class="cell-type">{{ typeLabel(entry) }}</td>
+                <td class="cell-size">{{ entry.kind === 'directory' ? '—' : formatSize(entry.size) }}</td>
+                <td class="cell-date">{{ formatDate(entry.modifiedAt) }}</td>
+                <td class="cell-action"><EntryActions v-bind="entryActions(entry)" /></td>
+              </tr>
+            </tbody>
+          </table>
+          <ul v-else class="entry-tiles" :class="`entry-tiles-${preferences.layout}`" aria-label="文件列表">
+            <li v-for="entry in visibleEntries" :key="entry.path" class="entry-tile">
+              <button type="button" class="entry-name" :title="entry.name" @click="openEntry(entry)">
+                <FileIcon :entry="entry" />
+                <span>{{ entry.name }}<small>{{ typeLabel(entry) }}{{ entry.kind === 'file' ? ` · ${formatSize(entry.size)}` : '' }}</small></span>
+              </button>
+              <EntryActions v-bind="entryActions(entry)" />
+            </li>
+          </ul>
+          <footer class="list-footer"><span>{{ filter.trim() ? `显示 ${visibleEntries.length} / ${entries.length} 项` : `共 ${entries.length} 项 · ${directoryCount} 个文件夹` }}</span><span v-if="loading && entries.length" role="status">正在刷新…</span></footer>
+        </section>
+        </template>
+      </main>
+    </div>
+
+    <DialogFrame v-if="dialog" :title="dialogTitle" :subtitle="dialog.entry?.name" :entry="dialog.entry" :busy="dialogBusy" :wide="fullscreenable" :fullscreenable="fullscreenable" :fullscreen="dialogFullscreen" @toggle-fullscreen="dialogFullscreen = !dialogFullscreen" @close="closeDialog()" @keydown.capture="dialogShortcut">
+      <template v-if="(dialog.kind === 'preview' || dialog.kind === 'editor') && dialog.gated">
+        <p class="notice notice-info" role="status"><Info :size="18" />此文件大小为 {{ formatSize(dialog.entry.size) }}，已达到自动打开阈值（{{ formatSize(preferences.autoBytes) }}）。继续后才会加载文件内容。</p>
+        <p v-if="dialog.error" class="notice notice-error" role="alert">{{ dialog.error }}</p>
+      </template>
+      <template v-else-if="dialog.kind === 'details'">
+        <p v-if="dialog.loading" class="dialog-loading" role="status"><LoaderCircle :size="20" class="spin" />正在读取详细信息…</p>
+        <p v-else-if="dialog.error" class="notice notice-error" role="alert">{{ dialog.error }}</p>
+        <template v-else>
+          <p v-if="dialog.entry.kind === 'file' && dialog.entry.size > detailLimit(dialog.entry)" class="notice notice-info"><Info :size="18" />此文件超过在线预览或编辑上限（{{ formatSize(detailLimit(dialog.entry)) }}），可以下载后打开。</p>
+          <p v-else-if="isEditableAsText(dialog.entry)" class="notice notice-info"><Info :size="18" />此文件没有受支持的格式。如果它是 UTF-8 文本，可以尝试作为文本文件编辑。</p>
+          <p v-else-if="dialog.entry.kind === 'file' && !isPreviewable(dialog.entry) && !isEditable(dialog.entry)" class="notice notice-info"><Info :size="18" />此文件不支持在线预览或编辑，可以下载后打开。</p>
+          <dl class="detail-grid">
+            <div class="detail-path"><dt>路径</dt><dd><code>{{ dialog.entry.path || '/' }}</code></dd></div>
+            <div><dt>类型</dt><dd>{{ typeLabel(dialog.entry) }}</dd></div>
+            <div><dt>大小</dt><dd :title="`${dialog.entry.size} 字节`">{{ dialog.entry.kind === 'directory' ? '—' : formatSize(dialog.entry.size) }}</dd></div>
+            <div><dt>修改时间</dt><dd>{{ formatDate(dialog.entry.modifiedAt) }}</dd></div>
+            <div><dt>权限（八进制）</dt><dd><code>{{ dialog.entry.permissions }}</code></dd></div>
+            <div v-if="dialog.entry.mime" class="detail-path"><dt>MIME 类型</dt><dd><code>{{ dialog.entry.mime }}</code></dd></div>
+          </dl>
+        </template>
+      </template>
+      <template v-else-if="dialog.kind === 'preview'">
+        <p v-if="dialog.loading" class="dialog-loading" role="status"><LoaderCircle :size="20" class="spin" />正在加载预览…</p>
+        <p v-else-if="dialog.error" class="notice notice-error" role="alert">{{ dialog.error }}</p>
+        <template v-else-if="dialog.entry.preview === 'text'">
+          <pre v-if="dialog.text.length" :key="dialog.page" class="text-preview" tabindex="0" aria-label="文本原文">{{ textPreview?.text }}</pre><p v-else class="preview-empty">此文件没有文本内容。</p>
+          <nav v-if="dialog.page > 0 || textPreview?.hasNext" class="preview-pages" aria-label="文本预览分页">
+            <button type="button" class="button button-white" :disabled="dialog.page === 0" @click="dialog.page--">上一段</button>
+            <span aria-live="polite">第 {{ dialog.page + 1 }} 段</span>
+            <button type="button" class="button button-white" :disabled="!textPreview?.hasNext" @click="dialog.page++">下一段</button>
+          </nav>
+        </template>
+        <div v-else-if="dialog.entry.preview === 'image'" class="image-preview"><img :src="pathUrl('media', dialog.entry.path)" :alt="dialog.entry.name" @error="mediaFailed" /></div>
+        <video v-else-if="dialog.entry.preview === 'video'" class="video-preview" controls preload="metadata" :aria-label="dialog.entry.name" :src="pathUrl('media', dialog.entry.path)" @error="mediaFailed"></video>
+        <div v-else-if="dialog.entry.preview === 'audio'" class="audio-preview"><audio controls preload="metadata" :aria-label="dialog.entry.name" :src="pathUrl('media', dialog.entry.path)" @error="mediaFailed"></audio></div>
+      </template>
+      <template v-else-if="dialog.kind === 'editor'">
+        <p v-if="dialog.error" class="notice notice-error" role="alert">{{ dialog.error }}</p>
+        <p v-if="dialog.loading" class="dialog-loading" role="status"><LoaderCircle :size="20" class="spin" />正在读取文本…</p>
+        <template v-else-if="dialog.version !== null || !dialog.error || dialog.text !== ''">
+          <CodeEditor :key="dialog.entry.path" v-model="dialog.text" :path="dialog.entry.path" :as-text="dialog.asText" :readonly="dialog.saving || dialog.discard || dialog.version === null" @error="dialog.error = 'Monaco 编辑器无法启动，请刷新页面后重试。'" />
+          <p v-if="dialog.discard" class="notice notice-warning" role="alert"><AlertCircle :size="18" />你有未保存的更改。放弃后，这些更改将丢失。</p>
+        </template>
+      </template>
+      <template v-else-if="dialog.kind === 'operation'">
+        <form id="operation-form" class="operation-form" @submit.prevent="submitOperation">
+          <label for="operation-value">{{ targetIsPath ? '目标路径（含名称）' : dialog.mode === 'new-folder' ? '文件夹名称' : dialog.mode === 'new-file' ? '文件名称' : '新名称' }}</label>
+          <input id="operation-value" ref="dialogInput" v-model="dialog.value" :placeholder="targetIsPath ? '例如：归档/记录.txt' : dialog.mode === 'new-folder' ? '例如：工作资料' : '例如：记录.txt'" :disabled="dialog.pending" aria-describedby="operation-hint" autocomplete="off" spellcheck="false" />
+          <p id="operation-hint" class="form-hint">{{ targetIsPath ? '目标相对于根目录，用 / 分隔；目标目录必须已存在。' : `位置：${parentPath(dialog.entry?.path ?? '') || (dialog.entry ? '/' : path || '/')}` }}</p>
+          <p v-if="dialog.error" class="notice notice-error" role="alert">{{ dialog.error }}</p>
+        </form>
+      </template>
+      <template v-else>
+        <p class="notice notice-error"><AlertCircle :size="19" /><span v-if="dialog.entry.kind === 'directory'">此操作会<strong>递归删除</strong>此文件夹及其中的全部文件和子文件夹，无法撤销。</span><span v-else>此操作会永久删除该项目，无法撤销。</span></p>
+        <p class="delete-path"><code>{{ dialog.entry.path }}</code></p>
+        <p v-if="dialog.error" class="notice notice-error" role="alert">{{ dialog.error }}</p>
+      </template>
+
+      <template #footer>
+        <template v-if="(dialog.kind === 'preview' || dialog.kind === 'editor') && dialog.gated">
+          <button type="button" class="button button-white" @click="closeDialog()">关闭</button>
+          <button type="button" class="button button-white" :disabled="downloading" @click="download(dialog.entry)"><Download :size="16" />下载</button>
+          <button type="button" class="button button-primary" @click="confirmOpen"><Eye v-if="dialog.kind === 'preview'" :size="17" /><Pencil v-else :size="16" />{{ dialog.kind === 'preview' ? '继续预览' : '继续编辑' }}</button>
+        </template>
+        <template v-else-if="dialog.kind === 'details' || dialog.kind === 'preview'">
+          <button type="button" class="button button-white" @click="closeDialog()">关闭</button>
+          <template v-if="dialog.kind === 'preview' || (!dialog.loading && !dialog.error)">
+            <button v-if="dialog.entry.kind === 'file'" type="button" class="button button-white" :disabled="downloading" @click="download(dialog.entry)"><Download :size="16" />下载</button>
+            <button v-if="dialog.kind === 'details' && isPreviewable(dialog.entry)" type="button" class="button button-primary" @click="openEntry(dialog.entry, 'preview')"><Eye :size="17" />预览</button>
+            <button v-if="isEditable(dialog.entry)" type="button" class="button" :class="dialog.kind === 'preview' || !isPreviewable(dialog.entry) ? 'button-primary' : 'button-soft'" @click="openEntry(dialog.entry, 'edit')"><Pencil :size="16" />编辑文本</button>
+            <button v-if="dialog.kind === 'details' && isEditableAsText(dialog.entry)" type="button" class="button button-primary" @click="openEntry(dialog.entry, 'edit-as-text')"><Pencil :size="16" />作为文本文件编辑</button>
+          </template>
+        </template>
+        <template v-else-if="dialog.kind === 'editor'">
+          <template v-if="dialog.discard">
+            <button type="button" class="button button-white" @click="dialog.discard = false">继续编辑</button><button type="button" class="button button-danger" @click="closeDialog(true)">放弃更改</button>
+          </template>
+          <template v-else>
+            <span v-if="!dialog.loading && dialog.version !== null" class="editor-status" role="status"><i :class="{ 'unsaved-dot': dirty }"></i>{{ dirty ? '未保存' : '无未保存的更改' }}</span>
+            <button type="button" class="button button-white" :disabled="dialog.saving" @click="closeDialog()">关闭</button>
+            <button type="button" class="button button-primary" :disabled="!dirty || dialog.saving || dialog.version === null" title="Ctrl / ⌘ + S" @click="saveEditor"><LoaderCircle v-if="dialog.saving" :size="16" class="spin" /><Save v-else :size="16" />{{ dialog.saving ? '正在保存…' : '保存更改' }}</button>
+          </template>
+        </template>
+        <template v-else-if="dialog.kind === 'operation'">
+          <button type="button" class="button button-white" :disabled="dialog.pending" @click="closeDialog()">取消</button><button type="submit" form="operation-form" class="button button-primary" :disabled="dialog.pending"><LoaderCircle v-if="dialog.pending" :size="16" class="spin" />{{ dialog.pending ? '正在处理…' : dialogTitle }}</button>
+        </template>
+        <template v-else>
+          <button type="button" class="button button-white" :disabled="dialog.pending" @click="closeDialog()">取消</button><button type="button" class="button button-danger" :disabled="dialog.pending" @click="confirmDelete"><LoaderCircle v-if="dialog.pending" :size="16" class="spin" /><Trash2 v-else :size="16" />{{ dialog.pending ? '正在删除…' : dialog.entry.kind === 'directory' ? '确认递归删除' : '确认删除' }}</button>
+        </template>
+      </template>
+    </DialogFrame>
+  </div>
+  <div v-if="toast" class="toast" :class="{ 'toast-error': toast.error }" :role="toast.error ? 'alert' : 'status'"><AlertCircle v-if="toast.error" :size="20" /><Check v-else :size="20" /><span>{{ toast.text }}</span><button type="button" class="icon-button" aria-label="关闭通知" @click="toast = null"><X :size="16" /></button></div>
+</template>
