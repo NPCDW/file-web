@@ -1,0 +1,11 @@
+services:
+  file-web:
+    image: npcdw/file-web
+    container_name: file-web
+    restart: unless-stopped
+    volumes:
+      - "./data:/data"
+    environment:
+      TZ: 'Asia/Shanghai'
+      LANG: 'C.UTF-8'
+      LC_ALL: 'C.UTF-8'
