@@ -30,6 +30,9 @@ export interface Entry {
 interface Listing { directory: Entry; entries: Entry[] }
 interface TextFile { text: string; version: string }
 
+export type ArchiveFormat = 'zip' | 'tar.gz'
+export type ArchiveStatus = { state: 'preparing' } | { state: 'ready'; filename: string } | { state: 'failed'; error: string }
+
 export class ApiError extends Error {
   readonly status: number
 
@@ -70,7 +73,7 @@ async function request<T>(url: string, init: RequestInit = {}, notifyUnauthorize
     throw new ApiError(0, '无法连接到文件服务，请检查网络连接后重试。')
   }
   if (!response.ok) {
-    if (response.status === 401 && notifyUnauthorized && epoch === authEpoch) onUnauthorized?.()
+    if (response.status === 401 && notifyUnauthorized && epoch === authEpoch && !init.signal?.aborted) onUnauthorized?.()
     const data = await response.json().catch(() => null)
     const detail = typeof data?.error === 'string' ? data.error : ''
     const reason = errors[response.status] ?? `请求失败（HTTP ${response.status}）。`
@@ -92,6 +95,9 @@ export function pathUrl(endpoint: 'list' | 'info' | 'text' | 'entry' | 'upload' 
   return `/api/${endpoint}?${new URLSearchParams({ path })}`
 }
 
+const archiveUrl = (id: string) => `/api/archives/${encodeURIComponent(id)}`
+export const archiveDownloadUrl = (id: string) => `${archiveUrl(id)}/download`
+
 export const api = {
   session: (notifyUnauthorized = true) => request<void>('/api/session', {}, notifyUnauthorized),
   login: (token: string) => request<void>('/api/login', {
@@ -105,10 +111,12 @@ export const api = {
   text: (path: string, asText = false) => request<TextFile>(pathUrl('text', path) + (asText ? '&asText=true' : '')),
   save: (path: string, text: string, version: string, asText = false) => request<Entry & { version: string }>('/api/text', json('PUT', { path, text, version, asText })),
   create: (path: string, kind: 'file' | 'directory') => request<Entry>('/api/create', json('POST', { path, kind })),
-  move: (source: string, destination: string) => request<Entry>('/api/move', json('POST', { source, destination })),
-  copy: (source: string, destination: string) => request<Entry>('/api/copy', json('POST', { source, destination })),
-  remove: (path: string) => request<void>(pathUrl('entry', path), { method: 'DELETE' }),
+  move: (source: string, destination: string, notifyUnauthorized = true) => request<Entry>('/api/move', json('POST', { source, destination }), notifyUnauthorized),
+  copy: (source: string, destination: string, notifyUnauthorized = true) => request<Entry>('/api/copy', json('POST', { source, destination }), notifyUnauthorized),
+  remove: (path: string, notifyUnauthorized = true) => request<void>(pathUrl('entry', path), { method: 'DELETE' }, notifyUnauthorized),
   upload: (path: string, file: File) => request<Entry>(pathUrl('upload', path), { method: 'POST', body: file }),
+  createArchive: (paths: string[], format: ArchiveFormat, signal: AbortSignal) => request<{ id: string }>('/api/archives', { ...json('POST', { paths, format }), signal }),
+  archiveStatus: (id: string, signal: AbortSignal) => request<ArchiveStatus>(archiveUrl(id), { signal }),
 }
 
 export function messageOf(reason: unknown) {

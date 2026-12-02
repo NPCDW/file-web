@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, defineComponent, h, nextTick, ref, watch } from 'vue'
 import {
-  AlertCircle, ArrowDown, ArrowRight, ArrowUp, ArrowUpDown, Check, ChevronDown, ChevronRight, CircleHelp, Download,
-  Eye, EyeOff, FilePlus2, Folder, FolderOpen, FolderPlus, HardDrive, Info, KeyRound, LayoutGrid, List,
+  AlertCircle, ArrowDown, ArrowRight, ArrowUp, ArrowUpDown, Check, ChevronDown, ChevronRight, Copy, Download,
+  Eye, EyeOff, FileArchive, FilePlus2, Folder, FolderOpen, FolderPlus, FolderUp, HardDrive, Info, KeyRound, LayoutGrid, List,
   ListTree, LoaderCircle, LockKeyhole, LogOut, Pencil, Plus, RefreshCw, Save, Search, Settings, ShieldCheck, Trash2, Upload, X,
 } from 'lucide-vue-next'
 import { pathUrl } from './api'
@@ -12,8 +12,9 @@ import type { OpenIntent } from './files'
 import { layoutLabels } from './preferences'
 import { useLayout } from './useLayout'
 import { useTheme } from './useTheme'
-import { operationLabel, useWorkspace } from './useWorkspace'
+import { archiveSelectionLimit, operationLabel, useWorkspace } from './useWorkspace'
 import type { Operation, SortKey } from './useWorkspace'
+import { batchLabels, batchSummary } from './workspaceBatch'
 import BrandMark from './components/BrandMark.vue'
 import DialogFrame from './components/DialogFrame.vue'
 import EntryActions from './components/EntryActions.vue'
@@ -27,18 +28,26 @@ const {
   session, token, loginBusy, loginError, loginNotice, logoutBusy, path, entries, loading, listError, filter,
   settings, settingsLoading, settingsError, settingsSaving, loadSettings, updateSettings, addShortcut,
   sort, crumbs, visibleEntries, directoryCount, dialog, dialogBusy, dirty, upload, uploadFailures, downloading, toast,
+  selectedCount, allSelected, someSelected, isSelected, toggleSelection, selectVisible, clearSelection,
+  startBatch, submitBatch, archiveTask, startArchive, submitArchive, archiveDownloadStarted, dismissArchive,
   connect, disconnect, load, navigate, changeSort, openEntry, openDetails, confirmOpen, mediaFailed, saveEditor, startOperation, submitOperation,
-  startDelete, confirmDelete, closeDialog, uploadFiles, download,
+  startDelete, confirmDelete, closeDialog, uploadFiles, uploadFolder, download,
 } = useWorkspace()
 
 const { layout: activeLayout, setLayout } = useLayout(() => settings.value?.preferences.layout)
 
 const showToken = ref(false)
 const input = ref<HTMLInputElement>()
+const folderInput = ref<HTMLInputElement>()
+const folderPickerSupported = computed(() => !!folderInput.value && 'webkitdirectory' in folderInput.value)
 const loginField = ref<HTMLInputElement>()
 const dialogInput = ref<HTMLInputElement>()
+const archiveFormatField = ref<HTMLSelectElement>()
+const batchCloseButton = ref<HTMLButtonElement>()
 const mainContent = ref<HTMLElement>()
 const showSettings = ref(false)
+const batchMode = ref(false)
+const showBatchOperations = computed(() => batchMode.value && !listError.value)
 const dialogFullscreen = ref(false)
 const fullscreenable = computed(() => dialog.value?.kind === 'preview' || dialog.value?.kind === 'editor')
 const preferences = computed(() => settings.value?.preferences)
@@ -60,8 +69,19 @@ const dialogTitle = computed(() => {
   if (item?.kind === 'preview') return '文件预览'
   if (item?.kind === 'editor') return item.asText ? '作为文本文件编辑' : '编辑文本'
   if (item?.kind === 'delete') return item.entry.kind === 'directory' ? '删除文件夹？' : '删除此项目？'
+  if (item?.kind === 'batch') return batchLabels[item.mode]
+  if (item?.kind === 'archive') return '打包下载'
   return item?.kind === 'operation' ? operationLabel[item.mode] : ''
 })
+const dialogEntry = computed(() => dialog.value && 'entry' in dialog.value ? dialog.value.entry : undefined)
+const dialogSubtitle = computed(() => {
+  const panel = dialog.value
+  if (panel?.kind === 'batch') return `${panel.entries.length} 个所选项目`
+  if (panel?.kind === 'archive') return `${panel.paths.length} 个所选项目`
+  return dialogEntry.value?.name
+})
+const archiveFormatLabels = { zip: 'ZIP', 'tar.gz': 'TAR.GZ' }
+const outcomeLabels = { succeeded: '成功', failed: '失败', unknown: '结果不明', skipped: '未执行' }
 const textPreview = computed(() => {
   const item = dialog.value
   return item?.kind === 'preview' ? previewPage(item.text, item.page) : null
@@ -105,10 +125,19 @@ function dialogShortcut(event: KeyboardEvent) {
     void saveEditor()
   }
 }
-function fileSelection(event: Event) {
+function fileSelection(event: Event, folder = false) {
   const field = event.target as HTMLInputElement
-  void uploadFiles(Array.from(field.files ?? []))
+  const files = Array.from(field.files ?? [])
   field.value = ''
+  if (folder) void uploadFolder(files)
+  else void uploadFiles(files)
+}
+function checked(event: Event) {
+  return (event.target as HTMLInputElement).checked
+}
+function setBatchMode(enabled: boolean) {
+  batchMode.value = enabled
+  if (!enabled) clearSelection()
 }
 function sortDirection(key: SortKey) {
   return sort.value.key === key ? (sort.value.descending ? 'descending' : 'ascending') : undefined
@@ -144,6 +173,7 @@ function detailLimit(entry: Entry) {
     ? maxBytes ?? Infinity : textLimit(maxBytes)
 }
 watch([path, filter, session], () => dismissMenu())
+watch([path, session, showSettings], () => setBatchMode(false))
 watch(fullscreenable, value => { if (!value) dialogFullscreen.value = false })
 watch(session, async value => {
   showToken.value = false
@@ -154,10 +184,18 @@ watch(session, async value => {
   }
 })
 watch(() => dialog.value?.kind, async value => {
-  if (value !== 'operation') return
   await nextTick()
-  dialogInput.value?.focus()
-  dialogInput.value?.select()
+  if (value === 'archive') archiveFormatField.value?.focus()
+  if (value === 'operation' || (value === 'batch' && dialog.value?.kind === 'batch' && dialog.value.mode !== 'delete')) {
+    dialogInput.value?.focus()
+    dialogInput.value?.select()
+  }
+})
+watch(() => dialog.value?.kind === 'batch' && !!dialog.value.outcomes, async completed => {
+  if (completed) {
+    await nextTick()
+    batchCloseButton.value?.focus()
+  }
 })
 </script>
 
@@ -249,22 +287,40 @@ watch(() => dialog.value?.kind, async value => {
             <p>{{ path ? '浏览和管理此目录中的文件。' : '在一个地方浏览、管理和编辑你的文件。' }}</p>
           </div>
           <div class="intro-actions">
-            <div class="menu-anchor" @click.stop>
-              <button type="button" class="button button-white" :aria-expanded="menu?.kind === 'create'" :disabled="Boolean(listError)" @click="toggleMenu($event, { kind: 'create' })"><Plus :size="18" />新建<ChevronDown :size="14" class="button-chevron" /></button>
-              <div v-if="menu?.kind === 'create'" class="action-menu create-menu" role="group" aria-label="新建项目">
-                <button type="button" @click="runAction(() => startOperation('new-folder'))"><FolderPlus :size="17" />新建文件夹</button>
-                <button type="button" @click="runAction(() => startOperation('new-file'))"><FilePlus2 :size="17" />新建文件</button>
+            <div class="intro-action-buttons">
+              <div class="menu-anchor" @click.stop>
+                <button type="button" class="button button-white" :aria-expanded="menu?.kind === 'create'" :disabled="Boolean(listError)" @click="toggleMenu($event, { kind: 'create' })"><Plus :size="18" />新建<ChevronDown :size="14" class="button-chevron" /></button>
+                <div v-if="menu?.kind === 'create'" class="action-menu create-menu" role="group" aria-label="新建项目">
+                  <button type="button" @click="runAction(() => startOperation('new-folder'))"><FolderPlus :size="17" />新建文件夹</button>
+                  <button type="button" @click="runAction(() => startOperation('new-file'))"><FilePlus2 :size="17" />新建文件</button>
+                </div>
               </div>
+              <input ref="input" hidden type="file" multiple @change="fileSelection" />
+              <input ref="folderInput" hidden type="file" webkitdirectory @change="fileSelection($event, true)" />
+              <button type="button" class="button button-white" aria-describedby="folder-upload-hint" :disabled="!folderPickerSupported || Boolean(upload || listError)" @click="folderInput?.click()"><FolderUp :size="18" />上传文件夹</button>
+              <button type="button" class="button button-primary" :disabled="Boolean(upload || listError)" @click="input?.click()"><Upload :size="18" />上传文件</button>
             </div>
-            <input ref="input" hidden type="file" multiple @change="fileSelection" />
-            <button type="button" class="button button-primary" :disabled="Boolean(upload || listError)" @click="input?.click()"><Upload :size="18" />上传文件</button>
+            <p id="folder-upload-hint" class="form-hint" v-if="folderPickerSupported">文件夹上传会保留层级，但浏览器不会提供空文件夹。</p>
+            <p id="folder-upload-hint" class="form-hint" v-else>此浏览器不支持选择文件夹，仍可上传多个文件。</p>
           </div>
         </section>
 
-        <div v-if="upload" class="notice notice-info upload-notice" role="status"><LoaderCircle :size="17" class="spin" /><span>正在上传 {{ upload.done + 1 }} / {{ upload.total }}：<strong>{{ upload.name }}</strong></span><progress :value="upload.done" :max="upload.total" aria-label="文件上传进度" /></div>
-        <section v-if="uploadFailures.length" class="notice notice-error upload-errors" aria-label="上传失败的文件">
-          <div><strong>部分文件上传失败</strong><ul><li v-for="(failure, index) in uploadFailures" :key="index">{{ failure }}</li></ul></div><button type="button" class="icon-button" aria-label="关闭上传错误" @click="uploadFailures = []"><X :size="17" /></button>
+        <div v-if="upload" class="notice notice-info upload-notice" role="status"><LoaderCircle :size="17" class="spin" /><span>{{ upload.phase === 'directory' ? '正在创建文件夹' : '正在上传文件' }} {{ Math.min(upload.done + 1, upload.total) }} / {{ upload.total }}：<strong>{{ upload.name }}</strong></span><progress :value="upload.done" :max="upload.total" aria-label="上传进度" /></div>
+        <section v-if="uploadFailures.length" class="notice notice-error upload-errors" aria-label="上传错误">
+          <div><strong>有项目未能上传</strong><ul><li v-for="(failure, index) in uploadFailures" :key="index">{{ failure }}</li></ul></div><button type="button" class="icon-button" aria-label="关闭上传错误" @click="uploadFailures = []"><X :size="17" /></button>
         </section>
+        <div v-if="archiveTask" class="notice archive-notice" :class="archiveTask.state === 'failed' ? 'notice-error' : 'notice-info'">
+          <p v-if="archiveTask.state === 'preparing'" role="status"><LoaderCircle :size="17" class="spin" />正在准备 {{ archiveFormatLabels[archiveTask.format] }} 压缩包…</p>
+          <div v-else-if="archiveTask.state === 'ready'">
+            <p role="status">{{ archiveFormatLabels[archiveTask.format] }} 压缩包已就绪，15 分钟内可下载一次。</p>
+            <a :href="archiveTask.href" :download="archiveTask.filename" target="_blank" rel="noopener" class="archive-download" @click="archiveDownloadStarted"><Download :size="16" />下载 {{ archiveTask.filename }}</a>
+          </div>
+          <p v-else-if="archiveTask.state === 'failed'" role="alert"><AlertCircle :size="17" />{{ archiveTask.error }}</p>
+          <p v-else-if="archiveTask.state === 'handed-off'" role="status">已将下载交给浏览器。请在浏览器的下载列表查看状态。</p>
+          <p v-else role="status">下载链接已过期。如仍需下载，请重新打包。</p>
+          <button v-if="archiveTask.state === 'preparing'" type="button" class="button button-white" @click="dismissArchive">停止跟踪</button>
+          <button v-else type="button" class="icon-button" aria-label="关闭压缩任务通知" @click="dismissArchive"><X :size="17" /></button>
+        </div>
 
         <WorkspaceNavigation class="file-topbar" :crumbs="crumbs" :path="path" :logout-busy="logoutBusy" @browse="load" @navigate="navigate" @settings="switchPage" @logout="disconnect" />
         <section class="file-panel" aria-labelledby="list-title" :aria-busy="loading">
@@ -275,9 +331,22 @@ watch(() => dialog.value?.kind, async value => {
               <div class="layout-switch" role="group" aria-label="文件排列">
                 <button v-for="layout in layouts" :key="layout.key" type="button" class="icon-button" :aria-label="`${layoutLabels[layout.key]}视图`" :title="`${layoutLabels[layout.key]}视图`" :aria-pressed="activeLayout === layout.key" @click="setLayout(layout.key)"><component :is="layout.icon" :size="17" /></button>
               </div>
+              <button type="button" class="button batch-toggle" :class="batchMode ? 'button-soft' : 'button-white'" :aria-expanded="showBatchOperations" :aria-controls="showBatchOperations ? 'batch-operations' : undefined" :disabled="!batchMode && (loading || Boolean(listError) || !visibleEntries.length)" @click="setBatchMode(!batchMode)">{{ batchMode ? '取消批量操作' : '批量操作' }}</button>
               <button type="button" class="icon-button reload-button" aria-label="刷新列表" title="刷新列表" :disabled="loading" @click="load()"><RefreshCw :size="17" :class="{ spin: loading }" /></button>
             </div>
           </header>
+          <div v-if="showBatchOperations" id="batch-operations" class="selection-bar">
+            <label class="select-visible"><input type="checkbox" class="selection-checkbox" :checked="allSelected" :indeterminate="someSelected" :disabled="loading || !visibleEntries.length" @change="selectVisible(checked($event))" />全选当前结果</label>
+            <span class="selection-count" role="status">已选 {{ selectedCount }} 项</span>
+            <div class="selection-actions" role="group" aria-label="批量操作">
+              <button type="button" class="button button-white" :disabled="loading || !selectedCount" @click="startBatch('move')"><ArrowRight :size="16" />移动</button>
+              <button type="button" class="button button-white" :disabled="loading || !selectedCount" @click="startBatch('copy')"><Copy :size="15" />复制</button>
+              <button type="button" class="button button-white selection-delete" :disabled="loading || !selectedCount" @click="startBatch('delete')"><Trash2 :size="15" />删除</button>
+              <button type="button" class="button button-soft" :disabled="loading || !selectedCount || selectedCount > archiveSelectionLimit || archiveTask?.state === 'preparing'" :aria-describedby="selectedCount > archiveSelectionLimit ? 'archive-selection-limit' : undefined" @click="startArchive"><FileArchive :size="16" />打包下载</button>
+              <button type="button" class="button button-white" :disabled="!selectedCount" @click="clearSelection">清除选择</button>
+            </div>
+            <p v-if="selectedCount > archiveSelectionLimit" id="archive-selection-limit" class="form-hint selection-hint">打包下载每次最多选择 {{ archiveSelectionLimit }} 项。</p>
+          </div>
           <div v-if="!listError && visibleEntries.length" class="list-sort" :class="{ 'list-sort-table': activeLayout === 'list' }">
             <label for="entry-sort">排序</label>
             <select id="entry-sort" :value="sort.key" @change="selectSort"><option v-for="column in columns" :key="column.key" :value="column.key">{{ column.label }}</option></select>
@@ -294,16 +363,18 @@ watch(() => dialog.value?.kind, async value => {
             <p>{{ filter.trim() ? '请换一个名称搜索，或清除当前筛选。' : '上传你已有的文件，或新建一个文件夹开始整理。' }}</p>
             <div class="state-actions"><button v-if="filter.trim()" type="button" class="button button-soft" @click="filter = ''">清除筛选</button><button v-else type="button" class="button button-soft" @click="startOperation('new-folder')"><FolderPlus :size="17" />新建文件夹</button></div>
           </div>
-          <table v-else-if="activeLayout === 'list'" class="file-table">
-            <colgroup><col class="col-name" /><col class="col-type" /><col class="col-size" /><col class="col-date" /><col class="col-action" /></colgroup>
+          <table v-else-if="activeLayout === 'list'" class="file-table" :class="{ 'batch-mode': batchMode }">
+            <colgroup><col v-if="batchMode" class="col-select" /><col class="col-name" /><col class="col-type" /><col class="col-size" /><col class="col-date" /><col class="col-action" /></colgroup>
             <thead><tr>
+              <th v-if="batchMode" class="cell-select" scope="col"><span class="sr-only">选择</span></th>
               <th v-for="column in columns" :key="column.key" :class="'cell-' + column.key" scope="col" :aria-sort="sortDirection(column.key)">
                 <button type="button" class="sort-button" @click="changeSort(column.key)">{{ column.label }}<ArrowDown v-if="sort.key === column.key && sort.descending" :size="13" /><ArrowUp v-else-if="sort.key === column.key" :size="13" /><ArrowUpDown v-else :size="12" class="sort-neutral" /></button>
               </th>
               <th class="cell-action" scope="col">操作</th>
             </tr></thead>
             <tbody>
-              <tr v-for="entry in visibleEntries" :key="entry.path">
+              <tr v-for="entry in visibleEntries" :key="entry.path" :class="{ 'entry-selected': batchMode && isSelected(entry.path) }">
+                <td v-if="batchMode" class="cell-select"><input type="checkbox" class="selection-checkbox" :aria-label="`选择 ${entry.name}`" :checked="isSelected(entry.path)" @change="toggleSelection(entry.path, checked($event))" /></td>
                 <td class="cell-name"><button type="button" class="entry-name" :title="entry.name" @click="openEntry(entry)"><FileIcon :entry="entry" /><span>{{ entry.name }}<small class="mobile-file-meta" aria-hidden="true">{{ typeLabel(entry) }}</small></span></button></td>
                 <td class="cell-type">{{ typeLabel(entry) }}</td>
                 <td class="cell-size">{{ entry.kind === 'directory' ? '—' : formatSize(entry.size) }}</td>
@@ -313,7 +384,8 @@ watch(() => dialog.value?.kind, async value => {
             </tbody>
           </table>
           <ul v-else class="entry-tiles" :class="`entry-tiles-${activeLayout}`" aria-label="文件列表">
-            <li v-for="entry in visibleEntries" :key="entry.path" class="entry-tile">
+            <li v-for="entry in visibleEntries" :key="entry.path" class="entry-tile" :class="{ 'entry-selected': batchMode && isSelected(entry.path) }">
+              <input v-if="batchMode" type="checkbox" class="selection-checkbox tile-selection" :aria-label="`选择 ${entry.name}`" :checked="isSelected(entry.path)" @change="toggleSelection(entry.path, checked($event))" />
               <button type="button" class="entry-name" :title="entry.name" @click="openEntry(entry)">
                 <FileIcon :entry="entry" />
                 <span>{{ entry.name }}<small>{{ typeLabel(entry) }}{{ entry.kind === 'file' ? ` · ${formatSize(entry.size)}` : '' }}</small></span>
@@ -327,7 +399,7 @@ watch(() => dialog.value?.kind, async value => {
       </main>
     </div>
 
-    <DialogFrame v-if="dialog" :title="dialogTitle" :subtitle="dialog.entry?.name" :entry="dialog.entry" :busy="dialogBusy" :wide="fullscreenable" :fullscreenable="fullscreenable" :fullscreen="dialogFullscreen" @toggle-fullscreen="dialogFullscreen = !dialogFullscreen" @close="closeDialog()" @keydown.capture="dialogShortcut">
+    <DialogFrame v-if="dialog" :title="dialogTitle" :subtitle="dialogSubtitle" :entry="dialogEntry" :busy="dialogBusy" :wide="fullscreenable" :fullscreenable="fullscreenable" :fullscreen="dialogFullscreen" @toggle-fullscreen="dialogFullscreen = !dialogFullscreen" @close="closeDialog()" @keydown.capture="dialogShortcut">
       <template v-if="(dialog.kind === 'preview' || dialog.kind === 'editor') && dialog.gated">
         <p class="notice notice-info" role="status"><Info :size="18" />此文件大小为 {{ formatSize(dialog.entry.size) }}，已达到自动打开阈值（{{ formatSize(preferences.autoBytes) }}）。继续后才会加载文件内容。</p>
         <p v-if="dialog.error" class="notice notice-error" role="alert">{{ dialog.error }}</p>
@@ -380,6 +452,46 @@ watch(() => dialog.value?.kind, async value => {
           <p v-if="dialog.error" class="notice notice-error" role="alert">{{ dialog.error }}</p>
         </form>
       </template>
+      <template v-else-if="dialog.kind === 'batch'">
+        <template v-if="dialog.outcomes">
+          <p class="notice notice-info" role="status">{{ batchSummary(dialog.outcomes) }}。</p>
+          <ul class="batch-entries" aria-label="逐项操作结果">
+            <li v-for="item in dialog.outcomes" :key="item.path">
+              <code>{{ item.path }}</code>
+              <span :class="`batch-${item.state}`">{{ outcomeLabels[item.state] }}<template v-if="item.state === 'failed' || item.state === 'unknown'">：{{ item.error }}</template></span>
+            </li>
+          </ul>
+        </template>
+        <div v-else-if="dialog.pending" class="notice notice-info upload-notice batch-progress" role="status">
+          <LoaderCircle :size="17" class="spin" />
+          <span v-if="dialog.progress">正在处理 {{ dialog.progress.done + 1 }} / {{ dialog.progress.total }}：<strong>{{ dialog.progress.name }}</strong></span>
+          <span v-else>正在检查目标文件夹…</span>
+          <progress :value="dialog.progress?.done" :max="dialog.entries.length" aria-label="批量操作进度" />
+        </div>
+        <template v-else>
+          <form id="batch-form" class="operation-form" @submit.prevent="submitBatch">
+            <p v-if="dialog.mode === 'delete'" class="notice notice-error"><AlertCircle :size="19" /><span>将永久删除以下项目。所选文件夹及其所有内容都会被递归删除，<strong>无法撤销</strong>。</span></p>
+            <template v-else>
+              <label for="batch-destination">目标文件夹</label>
+              <input id="batch-destination" ref="dialogInput" v-model="dialog.destination" placeholder="例如：归档，或 / 表示根目录" aria-describedby="batch-hint" autocomplete="off" spellcheck="false" />
+              <p id="batch-hint" class="form-hint">目标文件夹必须已存在。保留原名称，不覆盖已有项目。</p>
+            </template>
+            <ul class="batch-entries" aria-label="本次操作的项目"><li v-for="entry in dialog.entries" :key="entry.path"><code>{{ entry.path }}</code></li></ul>
+          </form>
+        </template>
+        <p v-if="dialog.error" :class="dialog.outcomes ? 'notice notice-warning' : 'notice notice-error'" role="alert">{{ dialog.error }}</p>
+      </template>
+      <template v-else-if="dialog.kind === 'archive'">
+        <form id="archive-form" class="operation-form" @submit.prevent="submitArchive">
+          <label for="archive-format">压缩格式</label>
+          <select id="archive-format" ref="archiveFormatField" v-model="dialog.format" aria-describedby="archive-hint">
+            <option value="zip">ZIP (.zip)</option>
+            <option value="tar.gz">TAR.GZ (.tar.gz)</option>
+          </select>
+          <p id="archive-hint" class="form-hint">每次最多打包 {{ archiveSelectionLimit }} 项。服务器准备完成后，会在文件列表上方显示下载链接。</p>
+          <p v-if="dialog.error" class="notice notice-error" role="alert">{{ dialog.error }}</p>
+        </form>
+      </template>
       <template v-else>
         <p class="notice notice-error"><AlertCircle :size="19" /><span v-if="dialog.entry.kind === 'directory'">此操作会<strong>递归删除</strong>此文件夹及其中的全部文件和子文件夹，无法撤销。</span><span v-else>此操作会永久删除该项目，无法撤销。</span></p>
         <p class="delete-path"><code>{{ dialog.entry.path }}</code></p>
@@ -413,6 +525,19 @@ watch(() => dialog.value?.kind, async value => {
         </template>
         <template v-else-if="dialog.kind === 'operation'">
           <button type="button" class="button button-white" :disabled="dialog.pending" @click="closeDialog()">取消</button><button type="submit" form="operation-form" class="button button-primary" :disabled="dialog.pending"><LoaderCircle v-if="dialog.pending" :size="16" class="spin" />{{ dialog.pending ? '正在处理…' : dialogTitle }}</button>
+        </template>
+        <template v-else-if="dialog.kind === 'batch'">
+          <button v-if="dialog.outcomes" ref="batchCloseButton" type="button" class="button button-white" @click="closeDialog()">关闭</button>
+          <template v-else>
+            <button type="button" class="button button-white" :disabled="dialog.pending" @click="closeDialog()">取消</button>
+            <button type="submit" form="batch-form" class="button" :class="dialog.mode === 'delete' ? 'button-danger' : 'button-primary'" :disabled="dialog.pending || loading">
+              <LoaderCircle v-if="dialog.pending" :size="16" class="spin" /><Trash2 v-else-if="dialog.mode === 'delete'" :size="16" />{{ dialog.pending ? '正在处理…' : dialog.mode === 'delete' ? '确认永久删除' : dialogTitle }}
+            </button>
+          </template>
+        </template>
+        <template v-else-if="dialog.kind === 'archive'">
+          <button type="button" class="button button-white" @click="closeDialog()">取消</button>
+          <button type="submit" form="archive-form" class="button button-primary" :disabled="loading"><FileArchive :size="17" />开始打包</button>
         </template>
         <template v-else>
           <button type="button" class="button button-white" :disabled="dialog.pending" @click="closeDialog()">取消</button><button type="button" class="button button-danger" :disabled="dialog.pending" @click="confirmDelete"><LoaderCircle v-if="dialog.pending" :size="16" class="spin" /><Trash2 v-else :size="16" />{{ dialog.pending ? '正在删除…' : dialog.entry.kind === 'directory' ? '确认递归删除' : '确认删除' }}</button>

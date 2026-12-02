@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::extract::{Request, State};
+use axum::extract::{FromRequestParts, Request, State};
+use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -15,6 +16,21 @@ use crate::{App, random_id};
 const SESSION_NAME: &str = "file_web_session";
 const SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 const MAX_SESSIONS: usize = 1024;
+
+#[derive(Clone)]
+pub(crate) struct Session(pub String);
+
+impl<S: Send + Sync> FromRequestParts<S> for Session {
+    type Rejection = Error;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self> {
+        parts
+            .extensions
+            .get::<Self>()
+            .cloned()
+            .ok_or(Error(StatusCode::UNAUTHORIZED, "此操作需要通过浏览器登录"))
+    }
+}
 
 pub(crate) struct Auth {
     token_hash: [u8; 32],
@@ -51,12 +67,12 @@ impl Auth {
             .is_some_and(|(_, token)| bool::from(self.token_hash.ct_eq(&Sha256::digest(token))))
     }
 
-    fn valid_session(&self, headers: &HeaderMap) -> bool {
-        cookie(headers).is_some_and(|id| {
+    fn valid_session<'a>(&self, headers: &'a HeaderMap) -> Option<&'a str> {
+        cookie(headers).filter(|id| {
             self.sessions
                 .lock()
                 .ok()
-                .and_then(|sessions| sessions.get(id).copied())
+                .and_then(|sessions| sessions.get(*id).copied())
                 .is_some_and(|expiry| expiry > Instant::now())
         })
     }
@@ -94,10 +110,13 @@ pub(crate) async fn allow_mutation(request: Request, next: Next) -> Result<Respo
 
 pub(crate) async fn require_auth(
     State(app): State<Arc<App>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Result<Response> {
-    if app.auth.valid_bearer(request.headers()) || app.auth.valid_session(request.headers()) {
+    if let Some(id) = app.auth.valid_session(request.headers()).map(str::to_owned) {
+        request.extensions_mut().insert(Session(id));
+        Ok(next.run(request).await)
+    } else if app.auth.valid_bearer(request.headers()) {
         Ok(next.run(request).await)
     } else {
         Err(Error(

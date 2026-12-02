@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -14,7 +15,7 @@ use crate::error::{Error, Result};
 use crate::random_id;
 
 pub(crate) const MAX_TEXT: usize = 16 * 1024 * 1024;
-const TEMP_PREFIX: &str = ".file-web-tmp-";
+pub(crate) const TEMP_PREFIX: &str = ".file-web-tmp-";
 const MAX_DEPTH: usize = 128;
 
 pub(crate) struct Files {
@@ -120,6 +121,11 @@ pub(crate) struct OpenFile {
     pub entry: Entry,
 }
 
+pub(crate) enum ArchiveEntry {
+    File(File, u64),
+    Directory,
+}
+
 impl Files {
     pub fn new(root: &Path) -> io::Result<Self> {
         Ok(Self {
@@ -209,6 +215,27 @@ impl Files {
             size: entry.size,
             entry,
         })
+    }
+
+    pub fn walk_archive(
+        &self,
+        paths: &[String],
+        max_entries: usize,
+        visit: impl FnMut(&str, ArchiveEntry) -> Result<()>,
+    ) -> Result<()> {
+        let mut walk = ArchiveWalk {
+            remaining: max_entries,
+            selected: paths.iter().map(String::as_str).collect(),
+            visit,
+        };
+        // A selected directory comes before any selected descendant. Traversal removes
+        // explicitly selected descendants as it visits them, without hiding missing paths.
+        while let Some(path) = walk.selected.pop_first() {
+            let (parent, name) = self.parent(path)?;
+            walk.count_entry()?;
+            walk.entry(&parent, &name, path)?;
+        }
+        Ok(())
     }
 
     pub fn read_text(&self, path: &str, as_text: bool) -> Result<Text> {
@@ -416,6 +443,71 @@ pub(crate) fn validate_path(path: &str, allow_root: bool) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn validate_archive_path(path: &str) -> Result<()> {
+    validate_path(path, false)?;
+    // Prevent archive members from being interpreted as drive paths, NTFS streams,
+    // or dot segments when extracted on Windows.
+    if path
+        .split('/')
+        .any(|part| part.contains(':') || part.trim_end_matches(['.', ' ']).is_empty())
+    {
+        return Err(Error::bad_path());
+    }
+    Ok(())
+}
+
+struct ArchiveWalk<'a, F> {
+    remaining: usize,
+    selected: BTreeSet<&'a str>,
+    visit: F,
+}
+
+impl<F: FnMut(&str, ArchiveEntry) -> Result<()>> ArchiveWalk<'_, F> {
+    fn count_entry(&mut self) -> Result<()> {
+        self.remaining = self.remaining.checked_sub(1).ok_or(Error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "归档项目数量超过服务器上限",
+        ))?;
+        Ok(())
+    }
+
+    fn entry(&mut self, parent: &OwnedFd, name: &CStr, path: &str) -> Result<()> {
+        let (pinned, stat) = pin_entry(parent, name)?;
+        match Kind::from(&stat) {
+            Kind::File if stat.st_nlink == 1 => {
+                let file = reopen_pinned(&pinned, OFlags::RDONLY)?;
+                drop(pinned);
+                (self.visit)(path, ArchiveEntry::File(file, stat.st_size.max(0) as u64))
+            }
+            Kind::Directory => {
+                let dir = fs::openat(&pinned, ".", dir_flags(), Mode::empty())?;
+                drop(pinned);
+                (self.visit)(path, ArchiveEntry::Directory)?;
+                for item in Dir::read_from(&dir)? {
+                    let item = item?;
+                    let child_name = item.file_name();
+                    if is_dot(child_name) {
+                        continue;
+                    }
+                    self.count_entry()?;
+                    if child_name.to_bytes().starts_with(TEMP_PREFIX.as_bytes()) {
+                        continue;
+                    }
+                    let child = format!(
+                        "{path}/{}",
+                        child_name.to_str().map_err(|_| Error::bad_path())?
+                    );
+                    validate_archive_path(&child)?;
+                    self.selected.remove(child.as_str());
+                    self.entry(&dir, child_name, &child)?;
+                }
+                Ok(())
+            }
+            _ => Err(Error::unsupported("归档不能包含符号链接、硬链接或特殊文件")),
+        }
+    }
+}
+
 fn check_destination(source: &str, destination: &str) -> Result<()> {
     if destination == source
         || destination
@@ -442,6 +534,14 @@ fn regular_file(parent: &OwnedFd, name: &CStr) -> Result<(File, Stat)> {
 }
 
 fn open_regular(parent: &OwnedFd, name: &CStr, access: OFlags) -> Result<(File, Stat)> {
+    let (pinned, stat) = pin_entry(parent, name)?;
+    if Kind::from(&stat) != Kind::File {
+        return Err(Error::unsupported("只能读取普通文件"));
+    }
+    Ok((reopen_pinned(&pinned, access)?, stat))
+}
+
+fn pin_entry(parent: &OwnedFd, name: &CStr) -> Result<(OwnedFd, Stat)> {
     // O_PATH inspects the inode without opening devices or waiting on FIFOs.
     let pinned = fs::openat(
         parent,
@@ -450,15 +550,16 @@ fn open_regular(parent: &OwnedFd, name: &CStr, access: OFlags) -> Result<(File, 
         Mode::empty(),
     )?;
     let stat = fs::fstat(&pinned)?;
-    if Kind::from(&stat) != Kind::File {
-        return Err(Error::unsupported("只能读取普通文件"));
-    }
+    Ok((pinned, stat))
+}
+
+fn reopen_pinned(pinned: &OwnedFd, access: OFlags) -> Result<File> {
     let fd = fs::open(
         format!("/proc/self/fd/{}", pinned.as_raw_fd()),
         access | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
-    Ok((fd.into(), stat))
+    Ok(fd.into())
 }
 
 fn entry_at(parent: &OwnedFd, name: &CStr, path: &str) -> Result<Entry> {

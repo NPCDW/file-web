@@ -1,8 +1,12 @@
 import { computed, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
-import { api, ApiError, messageOf, pathUrl, renewAuthEpoch, setUnauthorizedHandler } from './api'
-import type { Entry, Settings, SettingsPatch } from './api'
+import { api, ApiError, archiveDownloadUrl, messageOf, pathUrl, renewAuthEpoch, setUnauthorizedHandler } from './api'
+import type { ArchiveFormat, Entry, Settings, SettingsPatch } from './api'
 import { collator, formatSize, joinPath, navigationPath, parentPath, routeEntry, textLimit, typeLabel, validateName, validatePath } from './files'
 import type { OpenIntent } from './files'
+import { uploadFolderContents } from './folderUpload'
+import { batchSummary, runBatch } from './workspaceBatch'
+import type { BatchMode, BatchOutcome } from './workspaceBatch'
+import { useWorkspaceSelection } from './workspaceSelection'
 
 export type Operation = 'new-folder' | 'new-file' | 'rename' | 'move' | 'copy'
 export type SortKey = 'name' | 'type' | 'size' | 'date'
@@ -13,10 +17,36 @@ type Preview = Content & { kind: 'preview'; text: string; page: number }
 type Editor = Content & { kind: 'editor'; asText: boolean; text: string; savedText: string; version: string | null; saving: boolean; discard: boolean }
 type OperationForm = { kind: 'operation'; mode: Operation; entry?: Entry; value: string; pending: boolean; error: string }
 type DeleteForm = { kind: 'delete'; entry: Entry; pending: boolean; error: string }
-type Dialog = Details | Preview | Editor | OperationForm | DeleteForm
+type BatchForm = {
+  kind: 'batch'; mode: BatchMode; entries: Entry[]; destination: string; pending: boolean; error: string
+  progress: { name: string; done: number; total: number } | null; outcomes: BatchOutcome[] | null
+}
+type ArchiveForm = { kind: 'archive'; paths: string[]; format: ArchiveFormat; error: string }
+type Dialog = Details | Preview | Editor | OperationForm | DeleteForm | BatchForm | ArchiveForm
+type UploadProgress = { phase: 'directory' | 'file'; name: string; done: number; total: number }
+type ArchiveTask = { format: ArchiveFormat } & (
+  { state: 'preparing' | 'handed-off' | 'expired' } | { state: 'ready'; filename: string; href: string } | { state: 'failed'; error: string }
+)
 
 export const operationLabel: Record<Operation, string> = {
   'new-folder': '新建文件夹', 'new-file': '新建文件', rename: '重命名', move: '移动', copy: '复制',
+}
+
+export const archiveSelectionLimit = 256
+const archivePollInterval = 1500
+const archiveReadyLifetime = 15 * 60 * 1000
+
+function waitForArchivePoll(signal: AbortSignal) {
+  return new Promise<void>(resolve => {
+    if (signal.aborted) { resolve(); return }
+    const timer = setTimeout(finish, archivePollInterval)
+    function finish() {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', finish)
+      resolve()
+    }
+    signal.addEventListener('abort', finish, { once: true })
+  })
 }
 
 export function useWorkspace() {
@@ -38,8 +68,12 @@ export function useWorkspace() {
   const sort = ref<{ key: SortKey; descending: boolean }>({ key: 'name', descending: false })
   const dialog = shallowRef<Dialog | null>(null)
   const draft = shallowRef<Editor | null>(null)
-  const upload = ref<{ total: number; done: number; name: string } | null>(null)
+  const upload = ref<UploadProgress | null>(null)
   const uploadFailures = ref<string[]>([])
+  const archiveTask = shallowRef<ArchiveTask | null>(null)
+  let archiveController: AbortController | undefined
+  let archiveExpiryTimer: ReturnType<typeof setTimeout> | undefined
+  let archiveClickTimer: ReturnType<typeof setTimeout> | undefined
   const downloading = ref(false)
   const toast = ref<{ text: string; error: boolean } | null>(null)
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -66,9 +100,10 @@ export function useWorkspace() {
       return (order || byName) * (descending ? -1 : 1)
     })
   })
+  const selection = useWorkspaceSelection(() => visibleEntries.value, () => path.value, () => active() && !listError.value)
   const dialogBusy = computed(() => {
     const panel = dialog.value
-    return panel?.kind === 'editor' ? panel.saving : panel?.kind === 'delete' || panel?.kind === 'operation' ? panel.pending : false
+    return panel?.kind === 'editor' ? panel.saving : panel?.kind === 'delete' || panel?.kind === 'operation' || panel?.kind === 'batch' ? panel.pending : false
   })
 
   function flash(text: string, error = false) {
@@ -77,7 +112,7 @@ export function useWorkspace() {
     if (!error) timer = setTimeout(() => { toast.value = null }, 4500)
   }
 
-  function endSession(expired = false) {
+  function endSession(expired = false, operationNotice = '') {
     const current = dialog.value
     if (expired && current?.kind === 'editor' && hasChanges(current)) {
       draft.value = current
@@ -90,6 +125,8 @@ export function useWorkspace() {
     sessionRevision++
     renewAuthEpoch()
     listSequence++
+    clearArchive()
+    if (timer) clearTimeout(timer)
     entries.value = []
     settings.value = null
     settingsLoading.value = false
@@ -104,7 +141,9 @@ export function useWorkspace() {
     listError.value = ''
     filter.value = ''
     loginError.value = ''
-    loginNotice.value = expired ? (draft.value ? '会话已过期。请重新登录以继续编辑，未保存的内容仍在此页面中。' : '会话已过期，请重新登录。') : ''
+    loginNotice.value = expired
+      ? (draft.value ? '会话已过期。请重新登录以继续编辑，未保存的内容仍在此页面中。' : '会话已过期，请重新登录。') + operationNotice
+      : ''
     session.value = 'login'
   }
 
@@ -399,6 +438,160 @@ export function useWorkspace() {
     }
   }
 
+  function startBatch(mode: BatchMode) {
+    const selected = selection.selectedEntries.value
+    if (!active() || loading.value || listError.value || !selected.length || dialogBusy.value) return
+    dialog.value = reactive<BatchForm>({ kind: 'batch', mode, entries: selected, destination: '', pending: false, error: '', progress: null, outcomes: null })
+  }
+
+  async function submitBatch() {
+    const panel = dialog.value
+    if (panel?.kind !== 'batch' || panel.pending || panel.outcomes || !active() || loading.value) return
+    panel.error = ''
+    if (listError.value || panel.entries.some(entry => !selection.isSelected(entry.path))) {
+      panel.error = '部分项目已不可用，请关闭后重新选择。'
+      return
+    }
+    let target = ''
+    if (panel.mode !== 'delete') {
+      try {
+        if (!panel.destination) throw new Error('请输入目标文件夹路径，根目录请填 /。')
+        target = navigationPath(panel.destination)
+        for (const entry of panel.entries) {
+          if (joinPath(target, entry.name) === entry.path) throw new Error('目标文件夹必须与原文件夹不同。')
+          if (entry.kind === 'directory' && (target === entry.path || target.startsWith(`${entry.path}/`))) {
+            throw new Error('目标文件夹不能是所选文件夹或其子目录。')
+          }
+        }
+      } catch (reason) {
+        panel.error = messageOf(reason)
+        return
+      }
+    }
+    const revision = sessionRevision
+    const from = path.value
+    const isCurrent = () => active() && revision === sessionRevision && dialog.value === panel
+    panel.pending = true
+    if (panel.mode !== 'delete') {
+      try {
+        if ((await api.info(target)).kind !== 'directory') throw new Error('目标路径不是文件夹。')
+      } catch (reason) {
+        if (isCurrent()) {
+          panel.error = `未执行批量操作：${messageOf(reason)}`
+          panel.pending = false
+        }
+        return
+      }
+      if (!isCurrent()) return
+      if (loading.value || listError.value || panel.entries.some(entry => !selection.isSelected(entry.path))) {
+        panel.error = '文件列表已变化，请确认当前项目后重试。'
+        panel.pending = false
+        return
+      }
+    }
+    const { outcomes, stop } = await runBatch(panel.entries, {
+      active: isCurrent,
+      progress: current => { panel.progress = current },
+      // Report the queue's counts before taking the user to sign in again on a 401.
+      execute: entry => panel.mode === 'delete' ? api.remove(entry.path, false)
+        : api[panel.mode](entry.path, joinPath(target, entry.name), false),
+    })
+    if (!isCurrent()) return
+    if (stop === 'unauthorized') {
+      endSession(true, ` 批量操作已停止：${batchSummary(outcomes)}。`)
+      return
+    }
+    if (stop === 'unknown') panel.error = '请求中断，已停止后续操作，不会自动重试。'
+    panel.outcomes = outcomes
+    panel.pending = false
+    selection.clearSelection()
+    if (from === path.value) void load()
+  }
+
+  function startArchive() {
+    const selected = selection.selectedEntries.value
+    if (!active() || loading.value || listError.value || !selected.length || selected.length > archiveSelectionLimit || archiveController || dialogBusy.value) return
+    dialog.value = reactive<ArchiveForm>({ kind: 'archive', paths: selected.map(entry => entry.path), format: 'zip', error: '' })
+  }
+
+  function clearArchive() {
+    archiveController?.abort()
+    archiveController = undefined
+    clearTimeout(archiveExpiryTimer)
+    clearTimeout(archiveClickTimer)
+    archiveTask.value = null
+  }
+
+  function archiveDownloadStarted() {
+    const task = archiveTask.value
+    if (task?.state !== 'ready') return
+    const revision = sessionRevision
+    clearTimeout(archiveClickTimer)
+    // Let the link's native activation happen before removing it from the page.
+    archiveClickTimer = setTimeout(() => {
+      if (revision !== sessionRevision || archiveTask.value !== task) return
+      clearArchive()
+      archiveTask.value = { format: task.format, state: 'handed-off' }
+    }, 0)
+  }
+
+  function dismissArchive() {
+    const preparing = archiveTask.value?.state === 'preparing'
+    clearArchive()
+    if (preparing) flash('已停止跟踪，服务器可能仍在准备压缩包。')
+  }
+
+  async function submitArchive() {
+    const panel = dialog.value
+    if (panel?.kind !== 'archive' || archiveController || !active() || loading.value) return
+    if (listError.value || panel.paths.some(target => !selection.isSelected(target))) {
+      panel.error = '部分项目已不可用，请关闭后重新选择。'
+      return
+    }
+    const { paths, format } = panel
+    dialog.value = null
+    clearArchive()
+    const revision = sessionRevision
+    const controller = new AbortController()
+    const { signal } = controller
+    const isCurrent = () => active() && revision === sessionRevision && archiveController === controller && !signal.aborted
+    archiveController = controller
+    archiveTask.value = { format, state: 'preparing' }
+    let submitted = false
+    try {
+      const task = await api.createArchive(paths, format, signal)
+      if (!isCurrent()) return
+      const id = task?.id
+      if (typeof id !== 'string' || !id || id === '.' || id === '..') throw new Error('文件服务未返回有效的任务编号。')
+      submitted = true
+      while (isCurrent()) {
+        await waitForArchivePoll(signal)
+        if (!isCurrent()) return
+        const status = await api.archiveStatus(id, signal)
+        if (!isCurrent()) return
+        if (status?.state === 'ready' && typeof status.filename === 'string' && status.filename) {
+          const ready: ArchiveTask = { format, state: 'ready', filename: status.filename, href: archiveDownloadUrl(id) }
+          archiveTask.value = ready
+          archiveExpiryTimer = setTimeout(() => {
+            if (revision === sessionRevision && archiveTask.value === ready) archiveTask.value = { format, state: 'expired' }
+          }, archiveReadyLifetime)
+          return
+        }
+        if (status?.state === 'failed') {
+          archiveTask.value = { format, state: 'failed', error: status.error || '服务器未能生成压缩包。' }
+          return
+        }
+        if (status?.state !== 'preparing') throw new Error('文件服务未返回有效的压缩任务状态。')
+      }
+    } catch (reason) {
+      if (isCurrent()) {
+        archiveTask.value = { format, state: 'failed', error: `${submitted ? '无法查询任务进度' : '未能开始压缩任务'}：${messageOf(reason)}` }
+      }
+    } finally {
+      if (archiveController === controller) archiveController = undefined
+    }
+  }
+
   function closeDialog(discard = false) {
     if (dialogBusy.value) return
     const panel = dialog.value
@@ -414,7 +607,7 @@ export function useWorkspace() {
     const folder = path.value
     const revision = sessionRevision
     uploadFailures.value = []
-    upload.value = { total: files.length, done: 0, name: files[0].name }
+    upload.value = { phase: 'file', total: files.length, done: 0, name: files[0].name }
     let successes = 0
     for (const file of files) {
       if (revision !== sessionRevision) return
@@ -434,6 +627,32 @@ export function useWorkspace() {
     upload.value = null
     if (successes) flash(`已上传 ${successes} 个文件。`)
     if (folder === path.value) void load()
+  }
+
+  async function uploadFolder(files: readonly File[]) {
+    if (!files.length || upload.value || !active()) return
+    const folder = path.value
+    const revision = sessionRevision
+    const isCurrent = () => active() && revision === sessionRevision
+    uploadFailures.value = []
+    upload.value = { phase: 'directory', total: files.length, done: 0, name: files[0].webkitRelativePath?.split('/')[0] || files[0].name }
+    try {
+      const { created, uploaded } = await uploadFolderContents(folder, files, {
+        active: isCurrent,
+        create: target => api.create(target, 'directory'),
+        upload: (target, file) => api.upload(target, file),
+        progress: current => { if (isCurrent()) upload.value = current },
+        failure: (label, reason) => { if (isCurrent()) uploadFailures.value.push(`${label}：${messageOf(reason)}`) },
+      })
+      if (isCurrent() && (created || uploaded)) flash(`已创建 ${created} 个文件夹，上传 ${uploaded} 个文件。`)
+    } catch (reason) {
+      if (isCurrent()) uploadFailures.value.push(messageOf(reason))
+    } finally {
+      if (isCurrent()) {
+        upload.value = null
+        if (folder === path.value) void load()
+      }
+    }
   }
 
   async function download(entry: Entry) {
@@ -473,16 +692,21 @@ export function useWorkspace() {
 
   onMounted(async () => {
     setUnauthorizedHandler(() => { if (active()) endSession(true) })
+    const revision = sessionRevision
     try {
       await api.session(false)
-      beginSession()
+      if (revision === sessionRevision) beginSession()
     } catch (reason) {
+      if (revision !== sessionRevision) return
       session.value = 'login'
       if (!(reason instanceof ApiError && reason.status === 401)) loginError.value = messageOf(reason)
     }
   })
   onUnmounted(() => {
+    sessionRevision++
+    listSequence++
     setUnauthorizedHandler()
+    clearArchive()
     window.removeEventListener('beforeunload', preventUnload)
     if (timer) clearTimeout(timer)
   })
@@ -491,7 +715,8 @@ export function useWorkspace() {
     session, token, loginBusy, loginError, loginNotice, logoutBusy, path, entries, loading, listError, filter,
     settings, settingsLoading, settingsError, settingsSaving, loadSettings, updateSettings, addShortcut,
     sort, crumbs, visibleEntries, directoryCount, dialog, dialogBusy, dirty, upload, uploadFailures, downloading, toast,
+    ...selection, startBatch, submitBatch, archiveTask, startArchive, submitArchive, archiveDownloadStarted, dismissArchive,
     connect, disconnect, load, navigate, changeSort, openEntry, openDetails, confirmOpen, mediaFailed, saveEditor, startOperation, submitOperation,
-    startDelete, confirmDelete, closeDialog, uploadFiles, download, flash,
+    startDelete, confirmDelete, closeDialog, uploadFiles, uploadFolder, download, flash,
   }
 }

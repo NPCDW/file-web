@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use axum::body::{Body, HttpBody};
 use axum::extract::rejection::{JsonRejection, QueryRejection};
-use axum::extract::{DefaultBodyLimit, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -16,7 +16,7 @@ use tokio_util::io::ReaderStream;
 use crate::config::{SettingsPatch, SettingsView};
 use crate::error::{Error, Result};
 use crate::files::{Entry, Kind, Listing, MAX_TEXT, Preview, SavedText, Text};
-use crate::{App, auth};
+use crate::{App, archives, auth};
 
 pub(crate) fn router() -> Router<Arc<App>> {
     Router::new()
@@ -36,6 +36,15 @@ pub(crate) fn router() -> Router<Arc<App>> {
         .route("/copy", post(copy))
         .route("/entry", delete(delete_entry))
         .route("/upload", post(upload))
+        .route(
+            "/archives",
+            post(create_archive).layer(DefaultBodyLimit::max(archives::REQUEST_LIMIT)),
+        )
+        .route("/archives/{id}", get(archive_status))
+        .route(
+            "/archives/{id}/download",
+            get(download_archive).head(download_archive),
+        )
         .route("/download", get(download))
         .route("/media", get(media))
 }
@@ -250,6 +259,47 @@ async fn upload(
 
 fn upload_too_large() -> Error {
     Error(StatusCode::PAYLOAD_TOO_LARGE, "文件超过服务器的上传上限")
+}
+
+async fn create_archive(
+    State(app): State<Arc<App>>,
+    auth::Session(owner): auth::Session,
+    body: JsonInput<archives::Create>,
+) -> Result<(StatusCode, Json<archives::Created>)> {
+    let request = payload(body)?;
+    let created = app.archives.submit(owner, app.files.clone(), request)?;
+    Ok((StatusCode::ACCEPTED, Json(created)))
+}
+
+async fn archive_status(
+    State(app): State<Arc<App>>,
+    auth::Session(owner): auth::Session,
+    Path(id): Path<String>,
+) -> Result<Json<archives::Status>> {
+    Ok(Json(app.archives.status(&owner, &id)?))
+}
+
+async fn download_archive(
+    State(app): State<Arc<App>>,
+    auth::Session(owner): auth::Session,
+    Path(id): Path<String>,
+    method: Method,
+) -> Result<Response> {
+    let download = app.archives.download(&owner, &id, method == Method::HEAD)?;
+    let mut response = download.body.into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(download.format.mime()),
+    );
+    headers.insert(
+        header::CONTENT_LENGTH,
+        header_value(&download.length.to_string())?,
+    );
+    headers.insert(header::CONTENT_DISPOSITION, attachment(&download.filename)?);
+    // A Range request receives the entire attachment and uses up the one-time download.
+    headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("none"));
+    Ok(response)
 }
 
 async fn download(

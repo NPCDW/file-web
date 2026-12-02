@@ -1,3 +1,4 @@
+mod archives;
 mod auth;
 mod config;
 mod error;
@@ -19,6 +20,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use tokio::sync::Mutex;
 use tower_http::services::ServeDir;
 
+use archives::Archives;
 use auth::Auth;
 use config::{ConfigStore, Overrides};
 use error::{Error, Result};
@@ -33,7 +35,8 @@ pub struct Settings {
 }
 
 pub struct App {
-    files: Files,
+    files: Arc<Files>,
+    archives: Archives,
     web_root: Option<PathBuf>,
     auth: Auth,
     upload_limit: u64,
@@ -62,7 +65,8 @@ impl App {
             ));
         }
         Ok(Self {
-            files: Files::new(&root)?,
+            files: Arc::new(Files::new(&root)?),
+            archives: Archives::default(),
             web_root,
             auth: Auth::new(&settings.token, settings.secure_cookies)?,
             upload_limit: settings.upload_limit,

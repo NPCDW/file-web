@@ -1,4 +1,6 @@
 use std::fs;
+use std::io::Cursor;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, symlink};
 use std::os::unix::net::UnixListener;
 use std::sync::Arc;
@@ -50,6 +52,35 @@ impl Fixture {
         .await
     }
 
+    async fn login_cookie(&self) -> String {
+        let login = self.call("POST", "/api/login", None).await;
+        assert_eq!(login.status(), StatusCode::NO_CONTENT);
+        login.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned()
+    }
+
+    async fn session_call(
+        &self,
+        session: &str,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+    ) -> axum::response::Response {
+        self.send(
+            request(method, uri)
+                .header(header::COOKIE, session)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body.map_or_else(Body::empty, |body| Body::from(body.to_string())))
+                .unwrap(),
+        )
+        .await
+    }
+
     fn fixture(&self, path: &str, data: impl AsRef<[u8]>) {
         fs::write(self.root.path().join(path), data).unwrap();
     }
@@ -84,6 +115,319 @@ async fn json_body(response: axum::response::Response) -> Value {
             .unwrap(),
     )
     .unwrap()
+}
+
+async fn start_archive(fixture: &Fixture, cookie: &str, paths: &[&str], format: &str) -> String {
+    let response = fixture
+        .session_call(
+            cookie,
+            "POST",
+            "/api/archives",
+            Some(json!({"paths": paths, "format": format})),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let id = json_body(response).await["id"].as_str().unwrap().to_owned();
+    assert!(
+        id.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    );
+    format!("/api/archives/{id}")
+}
+
+async fn archive_outcome(fixture: &Fixture, cookie: &str, uri: &str) -> Value {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let response = fixture.session_call(cookie, "GET", uri, None).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let status = json_body(response).await;
+            if status["state"] != "preparing" {
+                return status;
+            }
+            assert_eq!(status, json!({"state":"preparing"}));
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn archive_downloads_extract_relative_paths_and_empty_directories() {
+    let fixture = Fixture::new();
+    fs::create_dir_all(fixture.root.path().join("资料/空目录")).unwrap();
+    fs::create_dir_all(fixture.root.path().join("资料/子目录")).unwrap();
+    fs::create_dir_all(fixture.root.path().join("其他")).unwrap();
+    fixture.fixture("资料/子目录/你好.txt", "你好，世界！\n");
+    fixture.fixture("其他/你好.txt", [0, 12, 255]);
+    symlink(
+        "/does-not-exist",
+        fixture.root.path().join("资料/.file-web-tmp-skip"),
+    )
+    .unwrap();
+    let cookie = fixture.login_cookie().await;
+    for (format, mime) in [("zip", "application/zip"), ("tar.gz", "application/gzip")] {
+        let uri = start_archive(
+            &fixture,
+            &cookie,
+            &["资料", "资料/子目录/你好.txt", "其他/你好.txt"],
+            format,
+        )
+        .await;
+        assert_eq!(
+            archive_outcome(&fixture, &cookie, &uri).await,
+            json!({"state":"ready", "filename":format!("archive.{format}")})
+        );
+        let download_uri = format!("{uri}/download");
+        let head = fixture
+            .session_call(&cookie, "HEAD", &download_uri, None)
+            .await;
+        assert_eq!(head.status(), StatusCode::OK);
+        let length: usize = head.headers()[header::CONTENT_LENGTH]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(head.headers()[header::ACCEPT_RANGES], "none");
+        assert!(to_bytes(head.into_body(), 1024).await.unwrap().is_empty());
+        let response = fixture
+            .send(
+                request("GET", &download_uri)
+                    .header(header::COOKIE, &cookie)
+                    .header(header::RANGE, "bytes=0-5")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], mime);
+        assert_eq!(response.headers()[header::ACCEPT_RANGES], "none");
+        assert!(!response.headers().contains_key(header::CONTENT_RANGE));
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        let disposition = response.headers()[header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap();
+        assert!(disposition.starts_with("attachment;"));
+        assert!(disposition.ends_with(&format!("archive.{format}")));
+        let data = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        assert_eq!(data.len(), length);
+        let extraction = tempfile::tempdir().unwrap();
+        if format == "zip" {
+            let mut zip = zip::ZipArchive::new(Cursor::new(data)).unwrap();
+            assert_eq!(zip.len(), 5);
+            zip.extract(extraction.path()).unwrap();
+        } else {
+            let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(data.as_ref()));
+            tar.unpack(extraction.path()).unwrap();
+        }
+        assert_eq!(
+            fs::read_to_string(extraction.path().join("资料/子目录/你好.txt")).unwrap(),
+            "你好，世界！\n"
+        );
+        assert_eq!(
+            fs::read(extraction.path().join("其他/你好.txt")).unwrap(),
+            [0, 12, 255]
+        );
+        assert!(extraction.path().join("资料/空目录").is_dir());
+        assert_eq!(
+            fs::read_dir(extraction.path().join("资料/空目录"))
+                .unwrap()
+                .count(),
+            0
+        );
+        assert!(
+            !extraction
+                .path()
+                .join("资料/.file-web-tmp-skip")
+                .is_symlink()
+        );
+        for url in [&uri, &download_uri] {
+            assert_eq!(
+                fixture
+                    .session_call(&cookie, "GET", url, None)
+                    .await
+                    .status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+    }
+
+    let uri = start_archive(&fixture, &cookie, &["资料"], "zip").await;
+    assert_eq!(
+        archive_outcome(&fixture, &cookie, &uri).await["filename"],
+        "资料.zip"
+    );
+    let head = fixture
+        .session_call(&cookie, "HEAD", &format!("{uri}/download"), None)
+        .await;
+    assert!(
+        head.headers()[header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .ends_with("filename*=UTF-8''%E8%B5%84%E6%96%99.zip")
+    );
+}
+
+#[tokio::test]
+async fn archive_requires_own_current_cookie_session() {
+    let fixture = Fixture::new();
+    fixture.fixture("example", "private");
+    let selection = json!({"paths":["example"], "format":"zip"});
+    assert_eq!(
+        fixture
+            .call("POST", "/api/archives", Some(selection))
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let owner = fixture.login_cookie().await;
+    let other = fixture.login_cookie().await;
+    let uri = start_archive(&fixture, &owner, &["example"], "zip").await;
+    assert_eq!(
+        archive_outcome(&fixture, &owner, &uri).await["state"],
+        "ready"
+    );
+    for url in [&uri, &format!("{uri}/download")] {
+        assert_eq!(
+            fixture.call("GET", url, None).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            fixture
+                .session_call(&other, "GET", url, None)
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            fixture
+                .send(request("GET", url).body(Body::empty()).unwrap())
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(
+        fixture
+            .session_call(&owner, "POST", "/api/logout", None)
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    let replacement = fixture.login_cookie().await;
+    assert_eq!(
+        fixture
+            .session_call(&owner, "GET", &uri, None)
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        fixture
+            .session_call(&replacement, "GET", &uri, None)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn archive_rejects_unsafe_paths_links_and_special_entries() {
+    use rustix::fs::{CWD, Mode, mkfifoat};
+    use std::ffi::OsStr;
+
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    let cookie = fixture.login_cookie().await;
+    fixture.fixture("regular", "ordinary");
+    fs::hard_link(root.join("regular"), root.join("hard-link")).unwrap();
+    fs::create_dir(root.join("linked-dir")).unwrap();
+    fs::create_dir(root.join("special-dir")).unwrap();
+    fs::create_dir(root.join("invalid-dir")).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("outside.txt"), b"not part of archive").unwrap();
+    symlink(outside.path(), root.join("redirect")).unwrap();
+    symlink(
+        outside.path().join("outside.txt"),
+        root.join("linked-dir/entry"),
+    )
+    .unwrap();
+    mkfifoat(CWD, root.join("special-dir/fifo"), Mode::RUSR | Mode::WUSR).unwrap();
+    fs::write(
+        root.join("invalid-dir")
+            .join(OsStr::from_bytes(b"invalid-\xff")),
+        b"invalid name",
+    )
+    .unwrap();
+    let _socket = UnixListener::bind(root.join("socket")).unwrap();
+    for path in [
+        "",
+        "/etc/passwd",
+        "../x",
+        "dir/../x",
+        "dir\\x",
+        "C:/Windows",
+        ".. /target",
+        "x/.file-web-tmp-hidden",
+    ] {
+        let response = fixture
+            .session_call(
+                &cookie,
+                "POST",
+                "/api/archives",
+                Some(json!({"paths":[path], "format":"zip"})),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path:?}");
+    }
+    for (paths, status) in [
+        (json!([]), StatusCode::BAD_REQUEST),
+        (json!(vec!["regular"; 257]), StatusCode::PAYLOAD_TOO_LARGE),
+        (
+            json!(["a".repeat(1024 * 1024)]),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+    ] {
+        let response = fixture
+            .session_call(
+                &cookie,
+                "POST",
+                "/api/archives",
+                Some(json!({"paths":paths, "format":"zip"})),
+            )
+            .await;
+        assert_eq!(response.status(), status);
+    }
+    for (format, paths) in [
+        (
+            "zip",
+            vec![
+                "redirect",
+                "redirect/outside.txt",
+                "linked-dir",
+                "hard-link",
+            ],
+        ),
+        (
+            "tar.gz",
+            vec!["special-dir/fifo", "special-dir", "socket", "invalid-dir"],
+        ),
+    ] {
+        let cookie = fixture.login_cookie().await;
+        for path in paths {
+            let uri = start_archive(&fixture, &cookie, &[path], format).await;
+            let status = archive_outcome(&fixture, &cookie, &uri).await;
+            assert_eq!(status["state"], "failed", "{path}: {status}");
+            assert!(!status["error"].as_str().unwrap().is_empty());
+            assert_eq!(
+                fixture
+                    .session_call(&cookie, "GET", &format!("{uri}/download"), None)
+                    .await
+                    .status(),
+                StatusCode::CONFLICT
+            );
+        }
+    }
 }
 
 #[tokio::test]
