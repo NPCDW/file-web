@@ -5,15 +5,16 @@ import {
   Eye, EyeOff, FilePlus2, Folder, FolderOpen, FolderPlus, HardDrive, Info, KeyRound, LayoutGrid, List,
   ListTree, LoaderCircle, LockKeyhole, LogOut, Pencil, Plus, RefreshCw, Save, Search, Settings, ShieldCheck, Trash2, Upload, X,
 } from 'lucide-vue-next'
-import { messageOf, pathUrl } from './api'
+import { pathUrl } from './api'
 import type { Entry } from './api'
 import { canEdit, canEditAsText, canPreview, formatDate, formatSize, parentPath, previewPage, textLimit, typeLabel } from './files'
 import type { OpenIntent } from './files'
 import { layoutLabels } from './preferences'
-import type { Layout } from './preferences'
+import { useLayout } from './useLayout'
 import { useTheme } from './useTheme'
 import { operationLabel, useWorkspace } from './useWorkspace'
 import type { Operation, SortKey } from './useWorkspace'
+import BrandMark from './components/BrandMark.vue'
 import DialogFrame from './components/DialogFrame.vue'
 import EntryActions from './components/EntryActions.vue'
 import FileIcon from './components/FileIcon.vue'
@@ -27,8 +28,10 @@ const {
   settings, settingsLoading, settingsError, settingsSaving, loadSettings, updateSettings, addShortcut,
   sort, crumbs, visibleEntries, directoryCount, dialog, dialogBusy, dirty, upload, uploadFailures, downloading, toast,
   connect, disconnect, load, navigate, changeSort, openEntry, openDetails, confirmOpen, mediaFailed, saveEditor, startOperation, submitOperation,
-  startDelete, confirmDelete, closeDialog, uploadFiles, download, flash,
+  startDelete, confirmDelete, closeDialog, uploadFiles, download,
 } = useWorkspace()
+
+const { layout: activeLayout, setLayout } = useLayout(() => settings.value?.preferences.layout)
 
 const showToken = ref(false)
 const input = ref<HTMLInputElement>()
@@ -110,16 +113,6 @@ function fileSelection(event: Event) {
 function sortDirection(key: SortKey) {
   return sort.value.key === key ? (sort.value.descending ? 'descending' : 'ascending') : undefined
 }
-async function setLayout(layout: Layout) {
-  dismissMenu()
-  if (settingsSaving.value || preferences.value?.layout === layout) return
-  try {
-    await updateSettings({ preferences: { layout } })
-    flash('文件排列已保存。')
-  } catch (reason) {
-    if (session.value === 'active') flash(`未能保存文件排列。${messageOf(reason)}`, true)
-  }
-}
 function selectSort(event: Event) {
   const key = (event.target as HTMLSelectElement).value as SortKey
   if (key !== sort.value.key) changeSort(key)
@@ -170,12 +163,12 @@ watch(() => dialog.value?.kind, async value => {
 
 <template>
   <main v-if="session === 'checking'" class="boot" aria-busy="true" role="status">
-    <span class="brand-mark"><FolderOpen :size="25" /></span>
+    <BrandMark />
     <span>正在连接文件工作台…</span>
   </main>
 
   <main v-else-if="session === 'login'" class="login-screen">
-    <div class="login-brand brand"><span class="brand-mark"><FolderOpen :size="22" /></span><span><strong>栖格文件</strong><small>文件工作台</small></span></div>
+    <div class="login-brand brand"><BrandMark /><span><strong>栖格文件</strong><small>文件工作台</small></span></div>
     <div class="login-layout">
       <section class="login-feature" aria-label="工作台介绍">
         <div class="feature-content">
@@ -213,7 +206,7 @@ watch(() => dialog.value?.kind, async value => {
   </main>
 
   <main v-else-if="!settings || !preferences" class="boot" :aria-busy="settingsLoading">
-    <span class="brand-mark"><FolderOpen :size="25" /></span>
+    <BrandMark />
     <template v-if="settingsError">
       <h1>未能加载设置</h1>
       <p class="notice notice-error" role="alert"><AlertCircle :size="18" />{{ settingsError }}</p>
@@ -228,7 +221,7 @@ watch(() => dialog.value?.kind, async value => {
   <div v-else class="workspace" @click="dismissMenu()" @keydown="onWorkspaceKey">
     <a class="skip-link" href="#main-content">跳转到{{ showSettings ? '设置' : '文件列表' }}</a>
     <aside class="sidebar" aria-label="工作区侧栏">
-      <div class="brand"><span class="brand-mark"><FolderOpen :size="22" /></span><span><strong>栖格文件</strong><small>文件工作台</small></span></div>
+      <div class="brand"><BrandMark /><span><strong>栖格文件</strong><small>文件工作台</small></span></div>
       <nav aria-label="工作区导航" class="side-navigation">
         <p class="nav-label">工作区</p>
         <button class="side-link" :class="{ 'side-primary': !showSettings }" type="button" :aria-current="showSettings || path ? undefined : 'page'" @click="browse('')"><HardDrive :size="18" /><span>我的文件</span><ChevronRight :size="15" class="side-arrow" /></button>
@@ -279,13 +272,13 @@ watch(() => dialog.value?.kind, async value => {
             <div class="list-label"><div class="list-symbol"><List :size="19" /></div><h2 id="list-title">文件列表</h2><span class="count">{{ entries.length }} 项</span></div>
             <div class="list-tools">
               <label class="search-box"><Search :size="17" aria-hidden="true" /><input v-model="filter" type="search" placeholder="搜索当前目录" aria-label="搜索当前目录" /></label>
-              <div class="layout-switch" role="group" aria-label="文件排列" :aria-busy="settingsSaving">
-                <button v-for="layout in layouts" :key="layout.key" type="button" class="icon-button" :aria-label="`${layoutLabels[layout.key]}视图`" :title="`${layoutLabels[layout.key]}视图`" :aria-pressed="preferences.layout === layout.key" :disabled="settingsSaving" @click="setLayout(layout.key)"><component :is="layout.icon" :size="17" /></button>
+              <div class="layout-switch" role="group" aria-label="文件排列">
+                <button v-for="layout in layouts" :key="layout.key" type="button" class="icon-button" :aria-label="`${layoutLabels[layout.key]}视图`" :title="`${layoutLabels[layout.key]}视图`" :aria-pressed="activeLayout === layout.key" @click="setLayout(layout.key)"><component :is="layout.icon" :size="17" /></button>
               </div>
               <button type="button" class="icon-button reload-button" aria-label="刷新列表" title="刷新列表" :disabled="loading" @click="load()"><RefreshCw :size="17" :class="{ spin: loading }" /></button>
             </div>
           </header>
-          <div v-if="!listError && visibleEntries.length" class="list-sort" :class="{ 'list-sort-table': preferences.layout === 'list' }">
+          <div v-if="!listError && visibleEntries.length" class="list-sort" :class="{ 'list-sort-table': activeLayout === 'list' }">
             <label for="entry-sort">排序</label>
             <select id="entry-sort" :value="sort.key" @change="selectSort"><option v-for="column in columns" :key="column.key" :value="column.key">{{ column.label }}</option></select>
             <button type="button" class="icon-button" :aria-label="sort.descending ? '当前降序，切换为升序' : '当前升序，切换为降序'" :title="sort.descending ? '降序' : '升序'" @click="changeSort(sort.key)"><ArrowDown v-if="sort.descending" :size="16" /><ArrowUp v-else :size="16" /></button>
@@ -301,7 +294,7 @@ watch(() => dialog.value?.kind, async value => {
             <p>{{ filter.trim() ? '请换一个名称搜索，或清除当前筛选。' : '上传你已有的文件，或新建一个文件夹开始整理。' }}</p>
             <div class="state-actions"><button v-if="filter.trim()" type="button" class="button button-soft" @click="filter = ''">清除筛选</button><button v-else type="button" class="button button-soft" @click="startOperation('new-folder')"><FolderPlus :size="17" />新建文件夹</button></div>
           </div>
-          <table v-else-if="preferences.layout === 'list'" class="file-table">
+          <table v-else-if="activeLayout === 'list'" class="file-table">
             <colgroup><col class="col-name" /><col class="col-type" /><col class="col-size" /><col class="col-date" /><col class="col-action" /></colgroup>
             <thead><tr>
               <th v-for="column in columns" :key="column.key" :class="'cell-' + column.key" scope="col" :aria-sort="sortDirection(column.key)">
@@ -319,7 +312,7 @@ watch(() => dialog.value?.kind, async value => {
               </tr>
             </tbody>
           </table>
-          <ul v-else class="entry-tiles" :class="`entry-tiles-${preferences.layout}`" aria-label="文件列表">
+          <ul v-else class="entry-tiles" :class="`entry-tiles-${activeLayout}`" aria-label="文件列表">
             <li v-for="entry in visibleEntries" :key="entry.path" class="entry-tile">
               <button type="button" class="entry-name" :title="entry.name" @click="openEntry(entry)">
                 <FileIcon :entry="entry" />

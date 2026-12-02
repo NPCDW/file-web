@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { nextTick, ref, watch } from 'vue'
-import { ChevronRight, CornerDownLeft, FolderOpen, Home, LogOut, Pencil, Settings } from 'lucide-vue-next'
+import { ChevronRight, CornerDownLeft, Home, LogOut, Pencil, Settings } from 'lucide-vue-next'
+import BrandMark from './BrandMark.vue'
 
 const { showSettings, crumbs = [], path } = defineProps<{
   showSettings?: boolean
@@ -56,7 +57,7 @@ watch(() => path, () => { void stopEditing() })
 <template>
   <header class="topbar">
     <div class="topbar-left">
-      <span class="brand-mark mobile-brand" aria-hidden="true"><FolderOpen :size="18" /></span>
+      <BrandMark class="mobile-brand" />
       <form v-if="editing" class="path-editor" @submit.prevent="submitPath" @focusout="editorFocusOut" @keydown.esc="cancelEdit">
         <input ref="pathField" v-model="draft" type="text" aria-label="目录路径" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="go" />
         <button type="submit" class="icon-button" title="前往路径" aria-label="前往路径" @pointerdown.prevent><CornerDownLeft :size="17" aria-hidden="true" /></button>

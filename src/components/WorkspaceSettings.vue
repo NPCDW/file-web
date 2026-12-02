@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, reactive, ref } from 'vue'
 import { AlertCircle, Folder, LoaderCircle, Plus, Save, X } from 'lucide-vue-next'
 import { messageOf } from '../api'
 import type { Settings, SettingsPatch, StartupField } from '../api'
@@ -44,8 +44,6 @@ const layout = ref(preferences.value.layout)
 const prefsSaving = ref(false)
 const prefsError = ref('')
 const prefsStatus = ref('')
-// A toolbar layout change can finish while the settings page is opening.
-watch(() => preferences.value.layout, value => { layout.value = value })
 
 function resetStartupFeedback() {
   startupError.value = ''
@@ -240,10 +238,11 @@ async function savePreferences() {
             <p id="auto-mib-hint" class="form-hint">达到此大小时，在编辑框或预览框中确认后才会加载内容。设为 0 则总是先确认。</p>
           </div>
           <div>
-            <label for="preferred-layout">文件列表布局</label>
-            <select id="preferred-layout" v-model="layout" :disabled="saving">
+            <label for="preferred-layout">默认文件列表布局</label>
+            <select id="preferred-layout" v-model="layout" aria-describedby="preferred-layout-hint" :disabled="saving">
               <option v-for="(label, key) in layoutLabels" :key="key" :value="key">{{ label }}</option>
             </select>
+            <p id="preferred-layout-hint" class="form-hint">仅在浏览器未保存布局时使用。文件列表工具栏的切换只保存在当前浏览器。</p>
           </div>
         </div>
         <p v-if="prefsError" class="notice notice-error" role="alert">{{ prefsError }}</p>
