@@ -81,6 +81,34 @@ impl Fixture {
         .await
     }
 
+    async fn check_transfer(
+        &self,
+        mode: &str,
+        source: &str,
+        destination: &str,
+    ) -> axum::response::Response {
+        self.call(
+            "POST",
+            "/api/transfer/check",
+            Some(json!({"mode": mode, "source": source, "destination": destination})),
+        )
+        .await
+    }
+
+    async fn transfer(
+        &self,
+        mode: &str,
+        source: &str,
+        destination: &str,
+        policy: Option<&str>,
+    ) -> axum::response::Response {
+        let mut body = json!({"source": source, "destination": destination});
+        if let Some(policy) = policy {
+            body["conflict"] = json!(policy);
+        }
+        self.call("POST", &format!("/api/{mode}"), Some(body)).await
+    }
+
     fn fixture(&self, path: &str, data: impl AsRef<[u8]>) {
         fs::write(self.root.path().join(path), data).unwrap();
     }
@@ -601,6 +629,489 @@ async fn create_save_copy_move_and_delete_without_overwriting() {
             .collect::<Vec<_>>(),
         ["backup", "renamed.md"]
     );
+}
+
+async fn assert_api_error(response: axum::response::Response, status: StatusCode) {
+    assert_eq!(response.status(), status);
+    assert!(
+        !json_body(response).await["error"]
+            .as_str()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn transfer_check_is_authenticated_read_only_and_classifies_actual_entries() {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    fixture.fixture("source.txt", "source");
+    fixture.fixture("target.txt", "target");
+    fs::hard_link(root.join("source.txt"), root.join("hard.txt")).unwrap();
+    fs::create_dir(root.join("left")).unwrap();
+    fs::create_dir(root.join("right")).unwrap();
+    symlink("missing", root.join("link")).unwrap();
+    symlink("right", root.join("directory-link")).unwrap();
+    let _socket = UnixListener::bind(root.join("socket")).unwrap();
+
+    let url = "/api/transfer/check";
+    let request_body = json!({"mode": "copy", "source": "source.txt", "destination": "free.txt"});
+    assert_api_error(
+        fixture
+            .send(
+                request("POST", url)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(request_body.to_string()))
+                    .unwrap(),
+            )
+            .await,
+        StatusCode::UNAUTHORIZED,
+    )
+    .await;
+    let cookie = fixture.login_cookie().await;
+    let response = fixture
+        .session_call(&cookie, "POST", url, Some(request_body))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(json_body(response).await, json!({"conflict": null}));
+
+    for (mode, source, destination, conflict) in [
+        ("copy", "source.txt", "target.txt", "file"),
+        ("move", "left", "right", "directory"),
+        ("move", "source.txt", "source.txt", "self"),
+        ("copy", "source.txt", "hard.txt", "self"),
+        ("copy", "left", "left", "self"),
+        ("move", "link", "link", "self"),
+        ("copy", "source.txt", "right", "other"),
+        ("move", "left", "target.txt", "other"),
+        ("copy", "source.txt", "link", "other"),
+        ("move", "source.txt", "socket", "other"),
+        ("move", "link", "target.txt", "other"),
+    ] {
+        let response = fixture.check_transfer(mode, source, destination).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "{source} -> {destination}"
+        );
+        assert_eq!(json_body(response).await, json!({"conflict": conflict}));
+    }
+    for (mode, source, destination, status) in [
+        ("copy", "missing", "missing", StatusCode::NOT_FOUND),
+        ("move", "source.txt", "missing/child", StatusCode::NOT_FOUND),
+        ("copy", "", "target.txt", StatusCode::BAD_REQUEST),
+        (
+            "move",
+            "source.txt",
+            "right/../target.txt",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "move",
+            "source.txt",
+            "directory-link/child",
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "copy",
+            "directory-link/child",
+            "target.txt",
+            StatusCode::BAD_REQUEST,
+        ),
+        ("copy", "left", "left/nested/child", StatusCode::CONFLICT),
+        (
+            "copy",
+            "link",
+            "target.txt",
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        ),
+        (
+            "copy",
+            "socket",
+            "target.txt",
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        ),
+        (
+            "invalid",
+            "source.txt",
+            "target.txt",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        assert_api_error(
+            fixture.check_transfer(mode, source, destination).await,
+            status,
+        )
+        .await;
+    }
+    assert!(!root.join("free.txt").exists());
+    assert_eq!(fs::read(root.join("source.txt")).unwrap(), b"source");
+    assert_eq!(fs::read(root.join("target.txt")).unwrap(), b"target");
+    assert_eq!(fs::read_dir(root.join("left")).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(root).unwrap().count(), 8);
+}
+
+#[tokio::test]
+async fn transfer_file_policies_preserve_legacy_errors_and_reject_stale_confirmation() {
+    for (mode, success) in [("copy", StatusCode::CREATED), ("move", StatusCode::OK)] {
+        let fixture = Fixture::new();
+        let root = fixture.root.path();
+        fixture.fixture("source.txt", "source");
+        fixture.fixture("target.txt", "target");
+        fs::hard_link(root.join("target.txt"), root.join("target-alias.txt")).unwrap();
+        for destination in ["source.txt", "target.txt"] {
+            assert_api_error(
+                fixture
+                    .transfer(mode, "source.txt", destination, None)
+                    .await,
+                StatusCode::CONFLICT,
+            )
+            .await;
+        }
+        for policy in ["overwrite", "rename", "merge-overwrite", "merge-rename"] {
+            assert_api_error(
+                fixture
+                    .transfer(mode, "source.txt", "vacant.txt", Some(policy))
+                    .await,
+                StatusCode::CONFLICT,
+            )
+            .await;
+            assert!(!root.join("vacant.txt").exists());
+        }
+        for invalid in [json!("skip"), Value::Null] {
+            let response = fixture
+                .call(
+                    "POST",
+                    &format!("/api/{mode}"),
+                    Some(json!({
+                        "source": "source.txt", "destination": "target.txt", "conflict": invalid
+                    })),
+                )
+                .await;
+            assert_api_error(response, StatusCode::UNPROCESSABLE_ENTITY).await;
+        }
+        let response = fixture
+            .transfer(mode, "source.txt", "target.txt", Some("overwrite"))
+            .await;
+        assert_eq!(response.status(), success);
+        let entry = json_body(response).await;
+        assert_eq!(entry["path"], "target.txt");
+        assert_eq!(entry["kind"], "file");
+        assert_eq!(fs::read(root.join("target.txt")).unwrap(), b"source");
+        assert_eq!(fs::read(root.join("target-alias.txt")).unwrap(), b"target");
+        assert_eq!(root.join("source.txt").exists(), mode == "copy");
+
+        // Near-limit multibyte names must still produce a valid, distinct Entry path.
+        let filename = format!("{}.txt", "测".repeat(83));
+        fixture.fixture("new-source", "renamed");
+        fixture.fixture(&filename, "original");
+        let response = fixture
+            .transfer(mode, "new-source", &filename, Some("rename"))
+            .await;
+        assert_eq!(response.status(), success);
+        let entry = json_body(response).await;
+        let renamed = entry["path"].as_str().unwrap();
+        assert_ne!(renamed, filename);
+        assert!(renamed.starts_with('测') && renamed.ends_with(".txt"));
+        assert!(renamed.len() <= 255);
+        assert_eq!(fs::read(root.join(renamed)).unwrap(), b"renamed");
+        assert_eq!(fs::read(root.join(filename)).unwrap(), b"original");
+        assert_eq!(root.join("new-source").exists(), mode == "copy");
+    }
+}
+
+#[tokio::test]
+async fn transfer_rename_handles_self_and_other_without_following_links() {
+    for (mode, success) in [("copy", StatusCode::CREATED), ("move", StatusCode::OK)] {
+        let fixture = Fixture::new();
+        let root = fixture.root.path();
+        fixture.fixture("file.txt", "data");
+        fs::hard_link(root.join("file.txt"), root.join("alias.txt")).unwrap();
+        fs::create_dir(root.join("folder.txt")).unwrap();
+        fixture.fixture("folder.txt/child", "child");
+        for (source, destination) in [
+            ("file.txt", "alias.txt"),
+            ("file.txt", "file.txt"),
+            ("folder.txt", "folder.txt"),
+        ] {
+            for policy in ["overwrite", "merge-overwrite", "merge-rename"] {
+                assert_api_error(
+                    fixture
+                        .transfer(mode, source, destination, Some(policy))
+                        .await,
+                    StatusCode::CONFLICT,
+                )
+                .await;
+            }
+        }
+        let response = fixture
+            .transfer(mode, "file.txt", "file.txt", Some("rename"))
+            .await;
+        assert_eq!(response.status(), success);
+        let entry = json_body(response).await;
+        let renamed = entry["path"].as_str().unwrap();
+        assert_ne!(renamed, "file.txt");
+        assert!(renamed.starts_with("file") && renamed.ends_with(".txt"));
+        assert_eq!(fs::read(root.join(renamed)).unwrap(), b"data");
+        assert_eq!(fs::read(root.join("alias.txt")).unwrap(), b"data");
+        assert_eq!(root.join("file.txt").exists(), mode == "copy");
+
+        let response = fixture
+            .transfer(mode, "folder.txt", "folder.txt", Some("rename"))
+            .await;
+        assert_eq!(response.status(), success);
+        let entry = json_body(response).await;
+        let renamed = entry["path"].as_str().unwrap();
+        assert_eq!(entry["kind"], "directory");
+        assert_ne!(renamed, "folder.txt");
+        assert!(renamed.starts_with("folder.txt"));
+        assert_eq!(
+            fs::read(root.join(renamed).join("child")).unwrap(),
+            b"child"
+        );
+        assert_eq!(root.join("folder.txt").exists(), mode == "copy");
+
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("safe.txt");
+        fs::write(&outside_file, "outside").unwrap();
+        symlink(&outside_file, root.join("out.txt")).unwrap();
+        fixture.fixture("safe-source.txt", "inside");
+        assert_api_error(
+            fixture
+                .transfer(mode, "safe-source.txt", "out.txt", Some("overwrite"))
+                .await,
+            StatusCode::CONFLICT,
+        )
+        .await;
+        let response = fixture
+            .transfer(mode, "safe-source.txt", "out.txt", Some("rename"))
+            .await;
+        assert_eq!(response.status(), success);
+        let entry = json_body(response).await;
+        assert_eq!(
+            fs::read(root.join(entry["path"].as_str().unwrap())).unwrap(),
+            b"inside"
+        );
+        assert_eq!(fs::read_link(root.join("out.txt")).unwrap(), outside_file);
+        assert_eq!(fs::read(&outside_file).unwrap(), b"outside");
+        if mode == "move" {
+            let response = fixture
+                .transfer(mode, "out.txt", "out.txt", Some("rename"))
+                .await;
+            assert_eq!(response.status(), success);
+            let entry = json_body(response).await;
+            assert_eq!(entry["kind"], "symlink");
+            let renamed = entry["path"].as_str().unwrap();
+            assert_eq!(fs::read_link(root.join(renamed)).unwrap(), outside_file);
+            assert!(!root.join("out.txt").is_symlink());
+            assert_eq!(
+                fixture
+                    .transfer(mode, renamed, "legacy-link", None)
+                    .await
+                    .status(),
+                success
+            );
+            assert_eq!(
+                fs::read_link(root.join("legacy-link")).unwrap(),
+                outside_file
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn transfer_merges_nested_directories_and_keeps_unrelated_target_entries() {
+    for (mode, success) in [("copy", StatusCode::CREATED), ("move", StatusCode::OK)] {
+        for policy in ["merge-overwrite", "merge-rename"] {
+            let fixture = Fixture::new();
+            let root = fixture.root.path();
+            fs::create_dir_all(root.join("source/nested/empty")).unwrap();
+            fs::create_dir_all(root.join("target/nested")).unwrap();
+            fixture.fixture("source/nested/shared.txt", "new");
+            fixture.fixture("source/nested/new.txt", "added");
+            fixture.fixture("source/root.txt", "root item");
+            fixture.fixture("target/nested/shared.txt", "old");
+            fixture.fixture("target/nested/only-target", "keep");
+            symlink("missing", root.join("target/nested/target-link")).unwrap();
+            let inode = fs::metadata(root.join("target")).unwrap().ino();
+            let response = fixture
+                .transfer(mode, "source", "target", Some(policy))
+                .await;
+            assert_eq!(response.status(), success);
+            let entry = json_body(response).await;
+            assert_eq!(entry["path"], "target");
+            assert_eq!(entry["kind"], "directory");
+            assert_eq!(fs::metadata(root.join("target")).unwrap().ino(), inode);
+            assert_eq!(
+                fs::read(root.join("target/nested/new.txt")).unwrap(),
+                b"added"
+            );
+            assert_eq!(
+                fs::read(root.join("target/root.txt")).unwrap(),
+                b"root item"
+            );
+            assert!(root.join("target/nested/empty").is_dir());
+            assert_eq!(
+                fs::read(root.join("target/nested/only-target")).unwrap(),
+                b"keep"
+            );
+            assert!(root.join("target/nested/target-link").is_symlink());
+            let target_nested = root.join("target/nested");
+            if policy == "merge-overwrite" {
+                assert_eq!(fs::read(target_nested.join("shared.txt")).unwrap(), b"new");
+                assert_eq!(fs::read_dir(&target_nested).unwrap().count(), 5);
+            } else {
+                assert_eq!(fs::read(target_nested.join("shared.txt")).unwrap(), b"old");
+                let renamed: Vec<_> = fs::read_dir(&target_nested)
+                    .unwrap()
+                    .map(|entry| entry.unwrap())
+                    .filter(|entry| {
+                        let name = entry.file_name();
+                        let name = name.to_str().unwrap();
+                        name.starts_with("shared") && name.ends_with(".txt") && name != "shared.txt"
+                    })
+                    .collect();
+                assert_eq!(renamed.len(), 1);
+                assert_eq!(fs::read(renamed[0].path()).unwrap(), b"new");
+                assert_eq!(fs::read_dir(&target_nested).unwrap().count(), 6);
+            }
+            assert_eq!(root.join("source").exists(), mode == "copy");
+        }
+    }
+}
+
+#[tokio::test]
+async fn transfer_merges_prevalidate_incompatible_and_hardlinked_children() {
+    use rustix::fs::{CWD, Mode, mkfifoat};
+
+    for mismatch in [
+        "directory",
+        "target-link",
+        "source-link",
+        "source-fifo",
+        "hardlink",
+    ] {
+        let fixture = Fixture::new();
+        let root = fixture.root.path();
+        fs::create_dir_all(root.join("source/nested")).unwrap();
+        fs::create_dir_all(root.join("target/nested")).unwrap();
+        fixture.fixture("source/otherwise-movable", "first");
+        fixture.fixture("target/keep", "original");
+        let source = root.join("source/nested/collision");
+        let target = root.join("target/nested/collision");
+        match mismatch {
+            "directory" => {
+                fs::write(&source, "incoming file").unwrap();
+                fs::create_dir(&target).unwrap();
+            }
+            "target-link" => {
+                fs::write(&source, "incoming file").unwrap();
+                symlink("missing", &target).unwrap();
+            }
+            "source-link" => {
+                symlink("missing", &source).unwrap();
+                fs::write(&target, "kept").unwrap();
+            }
+            "source-fifo" => {
+                mkfifoat(CWD, &source, Mode::RUSR | Mode::WUSR).unwrap();
+                fs::write(&target, "kept").unwrap();
+            }
+            "hardlink" => {
+                fs::write(&source, "same inode").unwrap();
+                fs::hard_link(&source, &target).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let original_source = fs::symlink_metadata(&source).unwrap().ino();
+        let original_target = fs::symlink_metadata(&target).unwrap().ino();
+        for mode in ["copy", "move"] {
+            for policy in ["merge-overwrite", "merge-rename"] {
+                if mismatch == "hardlink" && policy == "merge-rename" {
+                    continue;
+                }
+                assert_api_error(
+                    fixture
+                        .transfer(mode, "source", "target", Some(policy))
+                        .await,
+                    StatusCode::CONFLICT,
+                )
+                .await;
+                assert_eq!(
+                    fs::symlink_metadata(&source).unwrap().ino(),
+                    original_source
+                );
+                assert_eq!(
+                    fs::symlink_metadata(&target).unwrap().ino(),
+                    original_target
+                );
+                assert_eq!(fs::read(root.join("target/keep")).unwrap(), b"original");
+                assert!(!root.join("target/otherwise-movable").exists());
+                assert!(root.join("source/otherwise-movable").exists());
+            }
+        }
+        if mismatch == "hardlink" {
+            let response = fixture
+                .transfer("move", "source", "target", Some("merge-rename"))
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(!root.join("source").exists());
+            assert_eq!(fs::metadata(&target).unwrap().ino(), original_target);
+            assert_eq!(fs::read_dir(root.join("target/nested")).unwrap().count(), 2);
+        }
+    }
+}
+
+#[tokio::test]
+async fn transfer_rejects_directory_overlap_and_cleans_up_a_failed_copy() {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    fs::create_dir_all(root.join("parent/source/nested")).unwrap();
+    fixture.fixture("parent/source/file", "source");
+    symlink("missing", root.join("parent/source/nested/link")).unwrap();
+    for mode in ["copy", "move"] {
+        let check = fixture
+            .check_transfer(mode, "parent/source", "parent")
+            .await;
+        assert_eq!(check.status(), StatusCode::OK);
+        assert_eq!(json_body(check).await, json!({"conflict": "directory"}));
+        for policy in ["merge-overwrite", "merge-rename"] {
+            assert_api_error(
+                fixture
+                    .transfer(mode, "parent/source", "parent", Some(policy))
+                    .await,
+                StatusCode::CONFLICT,
+            )
+            .await;
+        }
+        assert_api_error(
+            fixture
+                .transfer(
+                    mode,
+                    "parent/source",
+                    "parent/source/nested",
+                    Some("rename"),
+                )
+                .await,
+            StatusCode::CONFLICT,
+        )
+        .await;
+    }
+    fixture.fixture("occupied", "original");
+    assert_api_error(
+        fixture
+            .transfer("copy", "parent/source", "occupied", Some("rename"))
+            .await,
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+    )
+    .await;
+    assert_eq!(fs::read(root.join("occupied")).unwrap(), b"original");
+    assert_eq!(
+        fs::read(root.join("parent/source/file")).unwrap(),
+        b"source"
+    );
+    assert!(!root.join("parent/file").exists());
+    assert_eq!(fs::read_dir(root).unwrap().count(), 2);
 }
 
 #[tokio::test]

@@ -3,15 +3,16 @@ import { ApiError, messageOf } from './api.ts'
 export type BatchMode = 'move' | 'copy' | 'delete'
 type BatchItem = { path: string; name: string }
 export type BatchOutcome = { path: string } & (
-  { state: 'succeeded' | 'skipped' } | { state: 'failed' | 'unknown'; error: string }
+  { state: 'succeeded'; destination?: string } | { state: 'skipped' } | { state: 'failed' | 'unknown'; error: string }
 )
 
 export const batchLabels: Record<BatchMode, string> = { move: '批量移动', copy: '批量复制', delete: '批量删除' }
 
 export async function runBatch<T extends BatchItem>(items: readonly T[], handlers: {
   active(): boolean
-  execute(item: T): Promise<unknown>
+  execute(item: T): Promise<{ path: string } | void>
   progress(current: { name: string; done: number; total: number }): void
+  failure?(reason: unknown): string
 }) {
   const outcomes: BatchOutcome[] = []
   let stop: 'unauthorized' | 'unknown' | 'inactive' | null = null
@@ -20,8 +21,8 @@ export async function runBatch<T extends BatchItem>(items: readonly T[], handler
     const { path, name } = item
     handlers.progress({ name, done: outcomes.length, total: items.length })
     try {
-      await handlers.execute(item)
-      outcomes.push({ path, state: 'succeeded' })
+      const entry = await handlers.execute(item)
+      outcomes.push(entry ? { path, state: 'succeeded', destination: entry.path } : { path, state: 'succeeded' })
     } catch (reason) {
       const status = reason instanceof ApiError ? reason.status : undefined
       if (status === 0 || status === 408 || status === 502 || status === 504 || (status !== undefined && status >= 200 && status < 300)) {
@@ -29,7 +30,9 @@ export async function runBatch<T extends BatchItem>(items: readonly T[], handler
         stop = 'unknown'
         break
       }
-      outcomes.push({ path, state: 'failed', error: status === 409 ? `目标冲突，未覆盖已有项目。 ${messageOf(reason)}` : messageOf(reason) })
+      const error = handlers.failure ? handlers.failure(reason)
+        : status === 409 ? `目标冲突，未覆盖已有项目。 ${messageOf(reason)}` : messageOf(reason)
+      outcomes.push({ path, state: 'failed', error })
       if (status === 401) { stop = 'unauthorized'; break }
     }
   }

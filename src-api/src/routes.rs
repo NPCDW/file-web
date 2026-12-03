@@ -15,7 +15,10 @@ use tokio_util::io::ReaderStream;
 
 use crate::config::{SettingsPatch, SettingsView};
 use crate::error::{Error, Result};
-use crate::files::{Entry, Kind, Listing, MAX_TEXT, Preview, SavedText, Text};
+use crate::files::{
+    ConflictPolicy, Entry, Kind, Listing, MAX_TEXT, Preview, SavedText, Text, TransferCheck,
+    TransferMode,
+};
 use crate::{App, archives, auth};
 
 pub(crate) fn router() -> Router<Arc<App>> {
@@ -32,6 +35,7 @@ pub(crate) fn router() -> Router<Arc<App>> {
                 .layer(DefaultBodyLimit::max(MAX_TEXT * 6 + 32 * 1024)),
         )
         .route("/create", post(create))
+        .route("/transfer/check", post(check_transfer))
         .route("/move", post(move_entry))
         .route("/copy", post(copy))
         .route("/entry", delete(delete_entry))
@@ -171,18 +175,45 @@ async fn create(
 }
 
 #[derive(Deserialize)]
-struct Transfer {
+struct CheckTransfer {
+    mode: TransferMode,
     source: String,
     destination: String,
 }
 
-async fn move_entry(State(app): State<Arc<App>>, body: JsonInput<Transfer>) -> Result<Json<Entry>> {
-    let Transfer {
-        source,
-        destination,
-    } = payload(body)?;
+async fn check_transfer(
+    State(app): State<Arc<App>>,
+    body: JsonInput<CheckTransfer>,
+) -> Result<Json<TransferCheck>> {
+    let request = payload(body)?;
     Ok(Json(
-        app.write(move |files| files.move_entry(&source, &destination))
+        app.read(move |files| {
+            files.check_transfer(request.mode, &request.source, &request.destination)
+        })
+        .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct Transfer {
+    source: String,
+    destination: String,
+    #[serde(default, deserialize_with = "present_policy")]
+    conflict: Option<ConflictPolicy>,
+}
+
+fn present_policy<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<ConflictPolicy>, D::Error> {
+    Option::<ConflictPolicy>::deserialize(deserializer)?
+        .map(Some)
+        .ok_or_else(|| serde::de::Error::custom("conflict must be a transfer policy"))
+}
+
+async fn move_entry(State(app): State<Arc<App>>, body: JsonInput<Transfer>) -> Result<Json<Entry>> {
+    let request = payload(body)?;
+    Ok(Json(
+        app.write(move |files| request.apply(files, TransferMode::Move))
             .await?,
     ))
 }
@@ -191,17 +222,26 @@ async fn copy(
     State(app): State<Arc<App>>,
     body: JsonInput<Transfer>,
 ) -> Result<(StatusCode, Json<Entry>)> {
-    let Transfer {
-        source,
-        destination,
-    } = payload(body)?;
+    let request = payload(body)?;
     Ok((
         StatusCode::CREATED,
         Json(
-            app.write(move |files| files.copy(&source, &destination))
+            app.write(move |files| request.apply(files, TransferMode::Copy))
                 .await?,
         ),
     ))
+}
+
+impl Transfer {
+    fn apply(self, files: &crate::files::Files, mode: TransferMode) -> Result<Entry> {
+        match (mode, self.conflict) {
+            (_, Some(policy)) => {
+                files.transfer_with_policy(mode, &self.source, &self.destination, policy)
+            }
+            (TransferMode::Move, None) => files.move_entry(&self.source, &self.destination),
+            (TransferMode::Copy, None) => files.copy(&self.source, &self.destination),
+        }
+    }
 }
 
 async fn delete_entry(State(app): State<Arc<App>>, query: QueryInput) -> Result<StatusCode> {

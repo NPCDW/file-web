@@ -1,12 +1,14 @@
 import { computed, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
 import { api, ApiError, archiveDownloadUrl, messageOf, pathUrl, renewAuthEpoch, setUnauthorizedHandler } from './api'
-import type { ArchiveFormat, Entry, Settings, SettingsPatch } from './api'
+import type { ArchiveFormat, Entry, Settings, SettingsPatch, TransferMode, TransferPolicy } from './api'
 import { collator, formatSize, joinPath, navigationPath, parentPath, routeEntry, textLimit, typeLabel, validateName, validatePath } from './files'
 import type { OpenIntent } from './files'
 import { uploadFolderContents } from './folderUpload'
 import { batchSummary, runBatch } from './workspaceBatch'
 import type { BatchMode, BatchOutcome } from './workspaceBatch'
 import { useWorkspaceSelection } from './workspaceSelection'
+import { applyConflictPolicy, checkTransfers, runCheckedTransfers } from './workspaceTransfer'
+import type { TransferCheck } from './workspaceTransfer'
 
 export type Operation = 'new-folder' | 'new-file' | 'rename' | 'move' | 'copy'
 export type SortKey = 'name' | 'type' | 'size' | 'date'
@@ -15,14 +17,20 @@ type Details = Surface & { kind: 'details' }
 type Content = Surface & { gated: boolean }
 type Preview = Content & { kind: 'preview'; text: string; page: number }
 type Editor = Content & { kind: 'editor'; asText: boolean; text: string; savedText: string; version: string | null; saving: boolean; discard: boolean }
-type OperationForm = { kind: 'operation'; mode: Operation; entry?: Entry; value: string; pending: boolean; error: string }
+type OperationForm = { kind: 'operation'; mode: Exclude<Operation, TransferMode>; entry?: Entry; value: string; pending: boolean; error: string }
 type DeleteForm = { kind: 'delete'; entry: Entry; pending: boolean; error: string }
+type BatchProgress = { name: string; done: number; total: number }
 type BatchForm = {
-  kind: 'batch'; mode: BatchMode; entries: Entry[]; destination: string; pending: boolean; error: string
-  progress: { name: string; done: number; total: number } | null; outcomes: BatchOutcome[] | null
+  kind: 'batch'; entries: Entry[]; pending: boolean; error: string
+  progress: BatchProgress | null; outcomes: BatchOutcome[] | null
+}
+type TransferForm = {
+  kind: 'transfer'; mode: TransferMode; entries: Entry[]; from: string; batch: boolean; directory: string; name: string
+  pending: boolean; error: string; target: string; progress: BatchProgress | null; outcomes: BatchOutcome[] | null
+  checks: TransferCheck[]; applyToAll: boolean
 }
 type ArchiveForm = { kind: 'archive'; paths: string[]; format: ArchiveFormat; error: string }
-type Dialog = Details | Preview | Editor | OperationForm | DeleteForm | BatchForm | ArchiveForm
+type Dialog = Details | Preview | Editor | OperationForm | DeleteForm | BatchForm | TransferForm | ArchiveForm
 type UploadProgress = { phase: 'directory' | 'file'; name: string; done: number; total: number }
 type ArchiveTask = { format: ArchiveFormat } & (
   { state: 'preparing' | 'handed-off' | 'expired' } | { state: 'ready'; filename: string; href: string } | { state: 'failed'; error: string }
@@ -103,8 +111,14 @@ export function useWorkspace() {
   const selection = useWorkspaceSelection(() => visibleEntries.value, () => path.value, () => active() && !listError.value)
   const dialogBusy = computed(() => {
     const panel = dialog.value
-    return panel?.kind === 'editor' ? panel.saving : panel?.kind === 'delete' || panel?.kind === 'operation' || panel?.kind === 'batch' ? panel.pending : false
+    return panel?.kind === 'editor' ? panel.saving : Boolean(panel && 'pending' in panel && panel.pending)
   })
+  const transferConflicts = computed(() => {
+    const panel = dialog.value
+    return panel?.kind === 'transfer' ? panel.checks.filter(item => item.state === 'conflict') : []
+  })
+  const pendingTransferConflicts = computed(() => transferConflicts.value.filter(item => !item.policy))
+  const transferConflict = computed(() => pendingTransferConflicts.value[0])
 
   function flash(text: string, error = false) {
     if (timer) clearTimeout(timer)
@@ -247,10 +261,11 @@ export function useWorkspace() {
     filter.value = ''
   }
 
-  async function load(next = path.value, nearest = false) {
+  async function load(next = path.value, nearest = false, stayOnError = false) {
     if (!active() || !settings.value) return
     const sequence = ++listSequence
-    if (!nearest) {
+    const deferDirectory = nearest || stayOnError
+    if (!deferDirectory) {
       selectDirectory(next)
       listError.value = ''
     }
@@ -258,16 +273,15 @@ export function useWorkspace() {
     try {
       const result = await api.list(next, nearest)
       if (sequence !== listSequence) return
-      if (nearest) {
-        selectDirectory(result.directory.path)
-        if (next !== result.directory.path) flash('已打开最近的父目录。')
-      }
+      if (deferDirectory) selectDirectory(result.directory.path)
+      if (nearest && next !== result.directory.path) flash('已打开最近的父目录。')
       listError.value = ''
       entries.value = result.entries
     } catch (reason) {
       if (sequence !== listSequence) return
-      if (nearest) flash(messageOf(reason), true)
+      if (deferDirectory) flash(messageOf(reason), true)
       else listError.value = messageOf(reason)
+      if (stayOnError && next !== path.value) void load()
     } finally {
       if (sequence === listSequence) loading.value = false
     }
@@ -386,25 +400,27 @@ export function useWorkspace() {
   }
 
   function startOperation(mode: Operation, entry?: Entry) {
-    dialog.value = reactive<OperationForm>({ kind: 'operation', mode, entry, pending: false, error: '', value: mode === 'rename' ? entry?.name ?? '' : entry?.path ?? '' })
+    if (mode === 'move' || mode === 'copy') {
+      if (entry) startTransfer(mode, [entry], false)
+      return
+    }
+    dialog.value = reactive<OperationForm>({ kind: 'operation', mode, entry, pending: false, error: '', value: mode === 'rename' ? entry?.name ?? '' : '' })
   }
 
   async function submitOperation() {
     const panel = dialog.value
     if (panel?.kind !== 'operation' || panel.pending) return
     const form = panel.mode
-    const targetIsPath = form === 'move' || form === 'copy'
     const value = panel.value
-    panel.error = (targetIsPath ? validatePath : validateName)(value)
+    panel.error = validateName(value)
     if (panel.error) return
     const entry = panel.entry
-    const destination = targetIsPath ? value : joinPath(entry ? parentPath(entry.path) : path.value, value)
+    const destination = joinPath(entry ? parentPath(entry.path) : path.value, value)
     if (entry && destination === entry.path) { panel.error = '请输入不同于原位置的名称或路径。'; return }
-    if (entry?.kind === 'directory' && destination.startsWith(`${entry.path}/`)) { panel.error = '不能将文件夹放进它自己的子目录。'; return }
     panel.pending = true
     try {
-      const result = form === 'new-folder' || form === 'new-file' ? await api.create(destination, form === 'new-folder' ? 'directory' : 'file')
-        : form === 'copy' ? await api.copy(entry!.path, destination) : await api.move(entry!.path, destination)
+      const result = form === 'rename' ? await api.move(entry!.path, destination)
+        : await api.create(destination, form === 'new-folder' ? 'directory' : 'file')
       if (dialog.value !== panel) return
       dialog.value = null
       flash(`${operationLabel[form]}成功：${result.name}`)
@@ -441,7 +457,11 @@ export function useWorkspace() {
   function startBatch(mode: BatchMode) {
     const selected = selection.selectedEntries.value
     if (!active() || loading.value || listError.value || !selected.length || dialogBusy.value) return
-    dialog.value = reactive<BatchForm>({ kind: 'batch', mode, entries: selected, destination: '', pending: false, error: '', progress: null, outcomes: null })
+    if (mode !== 'delete') {
+      startTransfer(mode, selected, true)
+      return
+    }
+    dialog.value = reactive<BatchForm>({ kind: 'batch', entries: selected, pending: false, error: '', progress: null, outcomes: null })
   }
 
   async function submitBatch() {
@@ -452,49 +472,15 @@ export function useWorkspace() {
       panel.error = '部分项目已不可用，请关闭后重新选择。'
       return
     }
-    let target = ''
-    if (panel.mode !== 'delete') {
-      try {
-        if (!panel.destination) throw new Error('请输入目标文件夹路径，根目录请填 /。')
-        target = navigationPath(panel.destination)
-        for (const entry of panel.entries) {
-          if (joinPath(target, entry.name) === entry.path) throw new Error('目标文件夹必须与原文件夹不同。')
-          if (entry.kind === 'directory' && (target === entry.path || target.startsWith(`${entry.path}/`))) {
-            throw new Error('目标文件夹不能是所选文件夹或其子目录。')
-          }
-        }
-      } catch (reason) {
-        panel.error = messageOf(reason)
-        return
-      }
-    }
     const revision = sessionRevision
     const from = path.value
     const isCurrent = () => active() && revision === sessionRevision && dialog.value === panel
     panel.pending = true
-    if (panel.mode !== 'delete') {
-      try {
-        if ((await api.info(target)).kind !== 'directory') throw new Error('目标路径不是文件夹。')
-      } catch (reason) {
-        if (isCurrent()) {
-          panel.error = `未执行批量操作：${messageOf(reason)}`
-          panel.pending = false
-        }
-        return
-      }
-      if (!isCurrent()) return
-      if (loading.value || listError.value || panel.entries.some(entry => !selection.isSelected(entry.path))) {
-        panel.error = '文件列表已变化，请确认当前项目后重试。'
-        panel.pending = false
-        return
-      }
-    }
     const { outcomes, stop } = await runBatch(panel.entries, {
       active: isCurrent,
       progress: current => { panel.progress = current },
       // Report the queue's counts before taking the user to sign in again on a 401.
-      execute: entry => panel.mode === 'delete' ? api.remove(entry.path, false)
-        : api[panel.mode](entry.path, joinPath(target, entry.name), false),
+      execute: entry => api.remove(entry.path, false),
     })
     if (!isCurrent()) return
     if (stop === 'unauthorized') {
@@ -506,6 +492,81 @@ export function useWorkspace() {
     panel.pending = false
     selection.clearSelection()
     if (from === path.value) void load()
+  }
+
+  function startTransfer(mode: TransferMode, items: Entry[], batch: boolean) {
+    dialog.value = reactive<TransferForm>({
+      kind: 'transfer', mode, entries: items, from: path.value, batch, directory: '/' + path.value,
+      name: batch ? '' : items[0].name, pending: false, error: '', target: '', progress: null, outcomes: null, checks: [], applyToAll: true,
+    })
+  }
+
+  async function submitTransfer() {
+    const panel = dialog.value
+    if (panel?.kind !== 'transfer' || panel.pending || panel.checks.length || panel.outcomes || !active()) return
+    panel.error = ''
+    if (panel.batch && (listError.value || panel.entries.some(entry => !selection.isSelected(entry.path)))) {
+      panel.error = '部分项目已不可用，请关闭后重新选择。'
+      return
+    }
+    try {
+      if (!panel.directory) throw new Error('请输入目标目录，根目录请填 /。')
+      panel.target = navigationPath(panel.directory)
+      const error = panel.batch ? '' : validateName(panel.name)
+      if (error) throw new Error(error)
+    } catch (reason) {
+      panel.error = messageOf(reason)
+      return
+    }
+    const items = panel.entries.map(({ path, name }) => ({
+      path, name, destination: joinPath(panel.target, panel.batch ? name : panel.name),
+    }))
+    const isCurrent = () => active() && dialog.value === panel
+    panel.pending = true
+    const checks = await checkTransfers(items, {
+      active: isCurrent,
+      check: item => api.checkTransfer(panel.mode, item.path, item.destination),
+    })
+    if (!isCurrent()) return
+    panel.checks = checks
+    panel.pending = false
+    if (!transferConflict.value) await executeTransfer(panel)
+  }
+
+  function resolveTransferConflict(policy: TransferPolicy) {
+    const panel = dialog.value
+    if (panel?.kind !== 'transfer' || panel.pending) return
+    if (!applyConflictPolicy(panel.checks, policy, panel.batch && panel.applyToAll)) return
+    panel.applyToAll = true
+    if (!transferConflict.value) void executeTransfer(panel)
+  }
+
+  async function executeTransfer(panel: TransferForm) {
+    const isCurrent = () => active() && dialog.value === panel
+    panel.pending = true
+    const result = await runCheckedTransfers(panel.checks, {
+      active: isCurrent,
+      progress: current => { panel.progress = current },
+      execute: (item, policy) => api[panel.mode](item.path, item.destination, false, policy),
+    })
+    if (!isCurrent()) return
+    panel.pending = false
+    if (!result) return
+    const { outcomes, stop } = result
+    if (stop === 'unauthorized') {
+      endSession(true, ` 操作已停止：${batchSummary(outcomes)}。`)
+      return
+    }
+    if (stop === 'unknown') panel.error = '请求中断，已停止后续操作，不会自动重试。'
+    panel.outcomes = outcomes
+    if (panel.batch) selection.clearSelection()
+  }
+
+  function openTransferTarget() {
+    const panel = dialog.value
+    if (panel?.kind !== 'transfer' || !panel.outcomes || panel.pending) return
+    dialog.value = null
+    void load(panel.target, false, true)
   }
 
   function startArchive() {
@@ -600,6 +661,7 @@ export function useWorkspace() {
       return
     }
     dialog.value = null
+    if (panel?.kind === 'transfer' && panel.outcomes) void load()
   }
 
   async function uploadFiles(files: File[]) {
@@ -715,7 +777,8 @@ export function useWorkspace() {
     session, token, loginBusy, loginError, loginNotice, logoutBusy, path, entries, loading, listError, filter,
     settings, settingsLoading, settingsError, settingsSaving, loadSettings, updateSettings, addShortcut,
     sort, crumbs, visibleEntries, directoryCount, dialog, dialogBusy, dirty, upload, uploadFailures, downloading, toast,
-    ...selection, startBatch, submitBatch, archiveTask, startArchive, submitArchive, archiveDownloadStarted, dismissArchive,
+    ...selection, startBatch, submitBatch, submitTransfer, transferConflicts, pendingTransferConflicts, transferConflict,
+    resolveTransferConflict, openTransferTarget, archiveTask, startArchive, submitArchive, archiveDownloadStarted, dismissArchive,
     connect, disconnect, load, navigate, changeSort, openEntry, openDetails, confirmOpen, mediaFailed, saveEditor, startOperation, submitOperation,
     startDelete, confirmDelete, closeDialog, uploadFiles, uploadFolder, download, flash,
   }

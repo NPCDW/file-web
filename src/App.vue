@@ -15,8 +15,10 @@ import { useTheme } from './useTheme'
 import { archiveSelectionLimit, operationLabel, useWorkspace } from './useWorkspace'
 import type { Operation, SortKey } from './useWorkspace'
 import { batchLabels, batchSummary } from './workspaceBatch'
+import { conflictChoices } from './workspaceTransfer'
 import BrandMark from './components/BrandMark.vue'
 import DialogFrame from './components/DialogFrame.vue'
+import DirectoryPicker from './components/DirectoryPicker.vue'
 import EntryActions from './components/EntryActions.vue'
 import FileIcon from './components/FileIcon.vue'
 import WorkspaceNavigation from './components/WorkspaceNavigation.vue'
@@ -29,7 +31,8 @@ const {
   settings, settingsLoading, settingsError, settingsSaving, loadSettings, updateSettings, addShortcut,
   sort, crumbs, visibleEntries, directoryCount, dialog, dialogBusy, dirty, upload, uploadFailures, downloading, toast,
   selectedCount, allSelected, someSelected, isSelected, toggleSelection, selectVisible, clearSelection,
-  startBatch, submitBatch, archiveTask, startArchive, submitArchive, archiveDownloadStarted, dismissArchive,
+  startBatch, submitBatch, submitTransfer, transferConflicts, pendingTransferConflicts, transferConflict, resolveTransferConflict, openTransferTarget,
+  archiveTask, startArchive, submitArchive, archiveDownloadStarted, dismissArchive,
   connect, disconnect, load, navigate, changeSort, openEntry, openDetails, confirmOpen, mediaFailed, saveEditor, startOperation, submitOperation,
   startDelete, confirmDelete, closeDialog, uploadFiles, uploadFolder, download,
 } = useWorkspace()
@@ -44,6 +47,7 @@ const loginField = ref<HTMLInputElement>()
 const dialogInput = ref<HTMLInputElement>()
 const archiveFormatField = ref<HTMLSelectElement>()
 const batchCloseButton = ref<HTMLButtonElement>()
+const conflictHeading = ref<HTMLElement>()
 const mainContent = ref<HTMLElement>()
 const showSettings = ref(false)
 const batchMode = ref(false)
@@ -69,14 +73,19 @@ const dialogTitle = computed(() => {
   if (item?.kind === 'preview') return '文件预览'
   if (item?.kind === 'editor') return item.asText ? '作为文本文件编辑' : '编辑文本'
   if (item?.kind === 'delete') return item.entry.kind === 'directory' ? '删除文件夹？' : '删除此项目？'
-  if (item?.kind === 'batch') return batchLabels[item.mode]
+  if (item?.kind === 'batch') return batchLabels.delete
+  if (item?.kind === 'transfer') return item.batch ? batchLabels[item.mode] : operationLabel[item.mode]
   if (item?.kind === 'archive') return '打包下载'
   return item?.kind === 'operation' ? operationLabel[item.mode] : ''
 })
-const dialogEntry = computed(() => dialog.value && 'entry' in dialog.value ? dialog.value.entry : undefined)
+const dialogEntry = computed(() => {
+  const panel = dialog.value
+  if (panel?.kind === 'transfer' && !panel.batch) return panel.entries[0]
+  return panel && 'entry' in panel ? panel.entry : undefined
+})
 const dialogSubtitle = computed(() => {
   const panel = dialog.value
-  if (panel?.kind === 'batch') return `${panel.entries.length} 个所选项目`
+  if (panel?.kind === 'batch' || (panel?.kind === 'transfer' && panel.batch)) return `${panel.entries.length} 个所选项目`
   if (panel?.kind === 'archive') return `${panel.paths.length} 个所选项目`
   return dialogEntry.value?.name
 })
@@ -86,7 +95,6 @@ const textPreview = computed(() => {
   const item = dialog.value
   return item?.kind === 'preview' ? previewPage(item.text, item.page) : null
 })
-const targetIsPath = computed(() => dialog.value?.kind === 'operation' && (dialog.value.mode === 'move' || dialog.value.mode === 'copy'))
 const editorNotice = (text: string, error = false) => defineComponent({
   render: () => h('p', { class: error ? 'notice notice-error' : 'dialog-loading', role: error ? 'alert' : 'status' }, text),
 })
@@ -186,12 +194,20 @@ watch(session, async value => {
 watch(() => dialog.value?.kind, async value => {
   await nextTick()
   if (value === 'archive') archiveFormatField.value?.focus()
-  if (value === 'operation' || (value === 'batch' && dialog.value?.kind === 'batch' && dialog.value.mode !== 'delete')) {
+  if (value === 'operation') {
     dialogInput.value?.focus()
     dialogInput.value?.select()
   }
 })
-watch(() => dialog.value?.kind === 'batch' && !!dialog.value.outcomes, async completed => {
+watch(() => transferConflict.value?.path, async current => {
+  if (!current) return
+  await nextTick()
+  conflictHeading.value?.focus()
+})
+watch(() => {
+  const panel = dialog.value
+  return (panel?.kind === 'batch' || panel?.kind === 'transfer') && !!panel.outcomes
+}, async completed => {
   if (completed) {
     await nextTick()
     batchCloseButton.value?.focus()
@@ -446,18 +462,19 @@ watch(() => dialog.value?.kind === 'batch' && !!dialog.value.outcomes, async com
       </template>
       <template v-else-if="dialog.kind === 'operation'">
         <form id="operation-form" class="operation-form" @submit.prevent="submitOperation">
-          <label for="operation-value">{{ targetIsPath ? '目标路径（含名称）' : dialog.mode === 'new-folder' ? '文件夹名称' : dialog.mode === 'new-file' ? '文件名称' : '新名称' }}</label>
-          <input id="operation-value" ref="dialogInput" v-model="dialog.value" :placeholder="targetIsPath ? '例如：归档/记录.txt' : dialog.mode === 'new-folder' ? '例如：工作资料' : '例如：记录.txt'" :disabled="dialog.pending" aria-describedby="operation-hint" autocomplete="off" spellcheck="false" />
-          <p id="operation-hint" class="form-hint">{{ targetIsPath ? '目标相对于根目录，用 / 分隔；目标目录必须已存在。' : `位置：${parentPath(dialog.entry?.path ?? '') || (dialog.entry ? '/' : path || '/')}` }}</p>
+          <label for="operation-value">{{ dialog.mode === 'new-folder' ? '文件夹名称' : dialog.mode === 'new-file' ? '文件名称' : '新名称' }}</label>
+          <input id="operation-value" ref="dialogInput" v-model="dialog.value" :placeholder="dialog.mode === 'new-folder' ? '例如：工作资料' : '例如：记录.txt'" :disabled="dialog.pending" aria-describedby="operation-hint" autocomplete="off" spellcheck="false" />
+          <p id="operation-hint" class="form-hint">位置：{{ parentPath(dialog.entry?.path ?? '') || (dialog.entry ? '/' : path || '/') }}</p>
           <p v-if="dialog.error" class="notice notice-error" role="alert">{{ dialog.error }}</p>
         </form>
       </template>
-      <template v-else-if="dialog.kind === 'batch'">
+      <template v-else-if="dialog.kind === 'batch' || dialog.kind === 'transfer'">
         <template v-if="dialog.outcomes">
           <p class="notice notice-info" role="status">{{ batchSummary(dialog.outcomes) }}。</p>
+          <p v-if="dialog.kind === 'transfer'" class="transfer-path">目标目录：<code>/{{ dialog.target }}</code></p>
           <ul class="batch-entries" aria-label="逐项操作结果">
             <li v-for="item in dialog.outcomes" :key="item.path">
-              <code>{{ item.path }}</code>
+              <span class="transfer-path"><code>{{ item.path }}</code><template v-if="item.state === 'succeeded' && item.destination"> → <code>/{{ item.destination }}</code></template></span>
               <span :class="`batch-${item.state}`">{{ outcomeLabels[item.state] }}<template v-if="item.state === 'failed' || item.state === 'unknown'">：{{ item.error }}</template></span>
             </li>
           </ul>
@@ -465,20 +482,31 @@ watch(() => dialog.value?.kind === 'batch' && !!dialog.value.outcomes, async com
         <div v-else-if="dialog.pending" class="notice notice-info upload-notice batch-progress" role="status">
           <LoaderCircle :size="17" class="spin" />
           <span v-if="dialog.progress">正在处理 {{ dialog.progress.done + 1 }} / {{ dialog.progress.total }}：<strong>{{ dialog.progress.name }}</strong></span>
-          <span v-else>正在检查目标文件夹…</span>
-          <progress :value="dialog.progress?.done" :max="dialog.entries.length" aria-label="批量操作进度" />
+          <span v-else>正在检查目标和同名项目…</span>
+          <progress :value="dialog.progress?.done" :max="dialog.progress?.total ?? dialog.entries.length" aria-label="操作进度" />
         </div>
-        <template v-else>
-          <form id="batch-form" class="operation-form" @submit.prevent="submitBatch">
-            <p v-if="dialog.mode === 'delete'" class="notice notice-error"><AlertCircle :size="19" /><span>将永久删除以下项目。所选文件夹及其所有内容都会被递归删除，<strong>无法撤销</strong>。</span></p>
-            <template v-else>
-              <label for="batch-destination">目标文件夹</label>
-              <input id="batch-destination" ref="dialogInput" v-model="dialog.destination" placeholder="例如：归档，或 / 表示根目录" aria-describedby="batch-hint" autocomplete="off" spellcheck="false" />
-              <p id="batch-hint" class="form-hint">目标文件夹必须已存在。保留原名称，不覆盖已有项目。</p>
-            </template>
-            <ul class="batch-entries" aria-label="本次操作的项目"><li v-for="entry in dialog.entries" :key="entry.path"><code>{{ entry.path }}</code></li></ul>
-          </form>
+        <template v-else-if="dialog.kind === 'transfer' && transferConflict">
+          <h3 ref="conflictHeading" tabindex="-1">名称冲突<template v-if="dialog.batch">（{{ transferConflicts.length - pendingTransferConflicts.length + 1 }} / {{ transferConflicts.length }}）</template></h3>
+          <p class="transfer-path">源：<code>/{{ transferConflict.path }}</code><br />目标：<code>/{{ transferConflict.destination }}</code></p>
+          <p class="notice notice-warning"><AlertCircle :size="18" aria-hidden="true" />{{ conflictChoices[transferConflict.conflict].message }}</p>
+          <template v-if="dialog.batch && pendingTransferConflicts.length > 1">
+            <label class="select-visible"><input v-model="dialog.applyToAll" type="checkbox" class="selection-checkbox" aria-describedby="transfer-apply-hint" />应用到全部同类冲突</label>
+            <p id="transfer-apply-hint" class="form-hint">所选方式也会用于其余未确认的同类冲突；其他类型仍会单独询问。</p>
+          </template>
+          <p v-if="dialog.batch" class="form-hint">所有冲突都确认后才会开始操作；取消不会改动任何项目。</p>
         </template>
+        <form v-else-if="dialog.kind === 'transfer'" id="transfer-form" class="operation-form" @submit.prevent="submitTransfer">
+          <DirectoryPicker v-model="dialog.directory" :initial-directory="dialog.from" />
+          <template v-if="!dialog.batch">
+            <label for="transfer-name">目标名称</label>
+            <input id="transfer-name" v-model="dialog.name" autocomplete="off" spellcheck="false" />
+          </template>
+          <p v-else class="form-hint">默认保留每个项目的原名；遇到同名项目时会先询问。</p>
+        </form>
+        <form v-else id="batch-form" class="operation-form" @submit.prevent="submitBatch">
+          <p class="notice notice-error"><AlertCircle :size="19" /><span>将永久删除以下项目。所选文件夹及其所有内容都会被递归删除，<strong>无法撤销</strong>。</span></p>
+          <ul class="batch-entries" aria-label="本次操作的项目"><li v-for="entry in dialog.entries" :key="entry.path"><code>{{ entry.path }}</code></li></ul>
+        </form>
         <p v-if="dialog.error" :class="dialog.outcomes ? 'notice notice-warning' : 'notice notice-error'" role="alert">{{ dialog.error }}</p>
       </template>
       <template v-else-if="dialog.kind === 'archive'">
@@ -526,12 +554,26 @@ watch(() => dialog.value?.kind === 'batch' && !!dialog.value.outcomes, async com
         <template v-else-if="dialog.kind === 'operation'">
           <button type="button" class="button button-white" :disabled="dialog.pending" @click="closeDialog()">取消</button><button type="submit" form="operation-form" class="button button-primary" :disabled="dialog.pending"><LoaderCircle v-if="dialog.pending" :size="16" class="spin" />{{ dialog.pending ? '正在处理…' : dialogTitle }}</button>
         </template>
+        <template v-else-if="dialog.kind === 'transfer'">
+          <template v-if="dialog.outcomes">
+            <button ref="batchCloseButton" type="button" class="button button-white" @click="closeDialog()">留在当前目录</button>
+            <button type="button" class="button button-primary" @click="openTransferTarget">跳转到目标目录<ArrowRight :size="16" aria-hidden="true" /></button>
+          </template>
+          <template v-else-if="transferConflict && !dialog.pending">
+            <button type="button" class="button button-white" @click="closeDialog()">取消</button>
+            <button v-for="option in conflictChoices[transferConflict.conflict].options" :key="option.policy" type="button" class="button" :class="option.policy.endsWith('overwrite') ? 'button-danger' : 'button-primary'" @click="resolveTransferConflict(option.policy)">{{ option.label }}</button>
+          </template>
+          <template v-else>
+            <button type="button" class="button button-white" :disabled="dialog.pending" @click="closeDialog()">取消</button>
+            <button type="submit" form="transfer-form" class="button button-primary" :disabled="dialog.pending"><LoaderCircle v-if="dialog.pending" :size="16" class="spin" />{{ dialog.pending ? '正在处理…' : dialogTitle }}</button>
+          </template>
+        </template>
         <template v-else-if="dialog.kind === 'batch'">
           <button v-if="dialog.outcomes" ref="batchCloseButton" type="button" class="button button-white" @click="closeDialog()">关闭</button>
           <template v-else>
             <button type="button" class="button button-white" :disabled="dialog.pending" @click="closeDialog()">取消</button>
-            <button type="submit" form="batch-form" class="button" :class="dialog.mode === 'delete' ? 'button-danger' : 'button-primary'" :disabled="dialog.pending || loading">
-              <LoaderCircle v-if="dialog.pending" :size="16" class="spin" /><Trash2 v-else-if="dialog.mode === 'delete'" :size="16" />{{ dialog.pending ? '正在处理…' : dialog.mode === 'delete' ? '确认永久删除' : dialogTitle }}
+            <button type="submit" form="batch-form" class="button button-danger" :disabled="dialog.pending || loading">
+              <LoaderCircle v-if="dialog.pending" :size="16" class="spin" /><Trash2 v-else :size="16" />{{ dialog.pending ? '正在处理…' : '确认永久删除' }}
             </button>
           </template>
         </template>

@@ -293,6 +293,7 @@ body:has(.dialog[open]) { overflow: hidden; }
 .editor-status .unsaved-dot { color: var(--warning); }
 .operation-form { display: grid; gap: 8px; }
 .operation-form input, .operation-form select { width: 100%; padding: 9px 10px; border-radius: 8px; border: 1px solid var(--strong-line); background: var(--surface-soft); color: var(--ink); font: inherit; }
+.transfer-path { overflow-wrap: anywhere; }
 .batch-entries { display: grid; gap: 3px; max-height: min(35vh, 245px); overflow: auto; padding: 6px 9px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface-soft); list-style: none; }
 .batch-entries li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 9px; padding: 4px 0; overflow-wrap: anywhere; }
 .batch-entries li + li { border-top: 1px solid var(--line); }

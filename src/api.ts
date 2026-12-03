@@ -30,6 +30,10 @@ export interface Entry {
 interface Listing { directory: Entry; entries: Entry[] }
 interface TextFile { text: string; version: string }
 
+export type TransferMode = 'move' | 'copy'
+export type TransferConflict = 'file' | 'directory' | 'self' | 'other'
+export type TransferPolicy = 'overwrite' | 'rename' | 'merge-overwrite' | 'merge-rename'
+
 export type ArchiveFormat = 'zip' | 'tar.gz'
 export type ArchiveStatus = { state: 'preparing' } | { state: 'ready'; filename: string } | { state: 'failed'; error: string }
 
@@ -106,13 +110,14 @@ export const api = {
   logout: () => request<void>('/api/logout', { method: 'POST' }),
   settings: () => request<Settings>('/api/settings'),
   patchSettings: (changes: SettingsPatch) => request<Settings>('/api/settings', json('PATCH', changes)),
-  list: (path: string, nearest = false) => request<Listing>(pathUrl('list', path) + (nearest ? '&nearest=true' : '')),
+  list: (path: string, nearest = false, signal?: AbortSignal) => request<Listing>(pathUrl('list', path) + (nearest ? '&nearest=true' : ''), { signal }),
   info: (path: string) => request<Entry>(pathUrl('info', path)),
   text: (path: string, asText = false) => request<TextFile>(pathUrl('text', path) + (asText ? '&asText=true' : '')),
   save: (path: string, text: string, version: string, asText = false) => request<Entry & { version: string }>('/api/text', json('PUT', { path, text, version, asText })),
   create: (path: string, kind: 'file' | 'directory') => request<Entry>('/api/create', json('POST', { path, kind })),
-  move: (source: string, destination: string, notifyUnauthorized = true) => request<Entry>('/api/move', json('POST', { source, destination }), notifyUnauthorized),
-  copy: (source: string, destination: string, notifyUnauthorized = true) => request<Entry>('/api/copy', json('POST', { source, destination }), notifyUnauthorized),
+  checkTransfer: (mode: TransferMode, source: string, destination: string) => request<{ conflict: TransferConflict | null }>('/api/transfer/check', json('POST', { mode, source, destination })),
+  move: (source: string, destination: string, notifyUnauthorized = true, conflict?: TransferPolicy) => request<Entry>('/api/move', json('POST', { source, destination, conflict }), notifyUnauthorized),
+  copy: (source: string, destination: string, notifyUnauthorized = true, conflict?: TransferPolicy) => request<Entry>('/api/copy', json('POST', { source, destination, conflict }), notifyUnauthorized),
   remove: (path: string, notifyUnauthorized = true) => request<void>(pathUrl('entry', path), { method: 'DELETE' }, notifyUnauthorized),
   upload: (path: string, file: File) => request<Entry>(pathUrl('upload', path), { method: 'POST', body: file }),
   createArchive: (paths: string[], format: ArchiveFormat, signal: AbortSignal) => request<{ id: string }>('/api/archives', { ...json('POST', { paths, format }), signal }),
