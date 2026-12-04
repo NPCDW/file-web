@@ -29,7 +29,7 @@ type TransferForm = {
   pending: boolean; error: string; target: string; progress: BatchProgress | null; outcomes: BatchOutcome[] | null
   checks: TransferCheck[]; applyToAll: boolean
 }
-type ArchiveForm = { kind: 'archive'; paths: string[]; format: ArchiveFormat; error: string }
+type ArchiveForm = { kind: 'archive'; entry?: Entry; paths: string[]; format: ArchiveFormat; error: string }
 type Dialog = Details | Preview | Editor | OperationForm | DeleteForm | BatchForm | TransferForm | ArchiveForm
 type UploadProgress = { phase: 'directory' | 'file'; name: string; done: number; total: number }
 type ArchiveTask = { format: ArchiveFormat } & (
@@ -569,10 +569,12 @@ export function useWorkspace() {
     void load(panel.target, false, true)
   }
 
-  function startArchive() {
-    const selected = selection.selectedEntries.value
-    if (!active() || loading.value || listError.value || !selected.length || selected.length > archiveSelectionLimit || archiveController || dialogBusy.value) return
-    dialog.value = reactive<ArchiveForm>({ kind: 'archive', paths: selected.map(entry => entry.path), format: 'zip', error: '' })
+  function startArchive(entry?: Entry) {
+    if (!active() || loading.value || listError.value || archiveController || dialogBusy.value) return
+    if (entry && entry.kind !== 'directory') return
+    const paths = entry ? [entry.path] : selection.selectedEntries.value.map(item => item.path)
+    if (!paths.length || paths.length > archiveSelectionLimit) return
+    dialog.value = reactive<ArchiveForm>({ kind: 'archive', entry, paths, format: 'zip', error: '' })
   }
 
   function clearArchive() {
@@ -605,11 +607,14 @@ export function useWorkspace() {
   async function submitArchive() {
     const panel = dialog.value
     if (panel?.kind !== 'archive' || archiveController || !active() || loading.value) return
-    if (listError.value || panel.paths.some(target => !selection.isSelected(target))) {
+    const { entry, paths, format } = panel
+    const unavailable = entry
+      ? !entries.value.some(item => item.path === entry.path && item.kind === 'directory')
+      : paths.some(target => !selection.isSelected(target))
+    if (listError.value || unavailable) {
       panel.error = '部分项目已不可用，请关闭后重新选择。'
       return
     }
-    const { paths, format } = panel
     dialog.value = null
     clearArchive()
     const revision = sessionRevision

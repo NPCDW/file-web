@@ -1,5 +1,6 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -220,6 +221,20 @@ pub(super) fn build(
     out.seal().map_err(archive_io)
 }
 
+fn common_parent(paths: &[String]) -> &Path {
+    let empty = Path::new("");
+    let mut parents = paths
+        .iter()
+        .map(|path| Path::new(path).parent().unwrap_or(empty));
+    let mut root = parents.next().unwrap_or(empty);
+    for parent in parents {
+        while !parent.starts_with(root) {
+            root = root.parent().unwrap_or(empty);
+        }
+    }
+    root
+}
+
 fn traverse(
     files: &Files,
     paths: &[String],
@@ -227,6 +242,13 @@ fn traverse(
     deadline: Instant,
     mut visit: impl FnMut(&str, Option<ExactFile>) -> Result<()>,
 ) -> Result<()> {
+    let empty = Path::new("");
+    let mut prefix = if paths.len() > 1 {
+        // Keep the common parent itself as the top-level directory.
+        common_parent(paths).parent().unwrap_or(empty)
+    } else {
+        empty
+    };
     let mut remaining = limits.source_bytes;
     files.walk_archive(paths, limits.entries, |path, entry| {
         check_time(deadline).map_err(archive_io)?;
@@ -242,9 +264,21 @@ fn traverse(
                     deadline,
                 })
             }
-            ArchiveEntry::Directory => None,
+            ArchiveEntry::Directory => {
+                if let [source] = paths
+                    && path == source
+                {
+                    prefix = Path::new(source).parent().unwrap_or(empty);
+                }
+                None
+            }
         };
-        visit(path, data)
+        let member = Path::new(path)
+            .strip_prefix(prefix)
+            .ok()
+            .and_then(Path::to_str)
+            .ok_or_else(Error::internal)?;
+        visit(member, data)
     })
 }
 

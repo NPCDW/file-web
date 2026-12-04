@@ -52,6 +52,7 @@ const mainContent = ref<HTMLElement>()
 const showSettings = ref(false)
 const batchMode = ref(false)
 const showBatchOperations = computed(() => batchMode.value && !listError.value)
+const archiveDisabled = computed(() => loading.value || archiveTask.value?.state === 'preparing')
 const dialogFullscreen = ref(false)
 const fullscreenable = computed(() => dialog.value?.kind === 'preview' || dialog.value?.kind === 'editor')
 const preferences = computed(() => settings.value?.preferences)
@@ -86,7 +87,7 @@ const dialogEntry = computed(() => {
 const dialogSubtitle = computed(() => {
   const panel = dialog.value
   if (panel?.kind === 'batch' || (panel?.kind === 'transfer' && panel.batch)) return `${panel.entries.length} 个所选项目`
-  if (panel?.kind === 'archive') return `${panel.paths.length} 个所选项目`
+  if (panel?.kind === 'archive' && !panel.entry) return `${panel.paths.length} 个所选项目`
   return dialogEntry.value?.name
 })
 const archiveFormatLabels = { zip: 'ZIP', 'tar.gz': 'TAR.GZ' }
@@ -166,12 +167,13 @@ function browse(target: string) {
 function entryActions(entry: Entry) {
   return {
     entry, expanded: menu.value?.kind === 'entry' && menu.value.path === entry.path,
-    previewable: isPreviewable(entry), editable: isEditable(entry), downloading: downloading.value,
+    previewable: isPreviewable(entry), editable: isEditable(entry), downloading: downloading.value, archiveDisabled: archiveDisabled.value,
     onToggle: (event: MouseEvent) => toggleMenu(event, { kind: 'entry', path: entry.path }),
     onOpen: (intent: OpenIntent) => runAction(() => openEntry(entry, intent)),
     onDetails: () => runAction(() => { void openDetails(entry) }),
     onOperation: (mode: Operation) => runAction(() => startOperation(mode, entry)),
     onDownload: () => runAction(() => { void download(entry) }),
+    onArchive: () => runAction(() => startArchive(entry)),
     onRemove: () => runAction(() => startDelete(entry)),
   }
 }
@@ -358,7 +360,7 @@ watch(() => {
               <button type="button" class="button button-white" :disabled="loading || !selectedCount" @click="startBatch('move')"><ArrowRight :size="16" />移动</button>
               <button type="button" class="button button-white" :disabled="loading || !selectedCount" @click="startBatch('copy')"><Copy :size="15" />复制</button>
               <button type="button" class="button button-white selection-delete" :disabled="loading || !selectedCount" @click="startBatch('delete')"><Trash2 :size="15" />删除</button>
-              <button type="button" class="button button-soft" :disabled="loading || !selectedCount || selectedCount > archiveSelectionLimit || archiveTask?.state === 'preparing'" :aria-describedby="selectedCount > archiveSelectionLimit ? 'archive-selection-limit' : undefined" @click="startArchive"><FileArchive :size="16" />打包下载</button>
+              <button type="button" class="button button-soft" :disabled="archiveDisabled || !selectedCount || selectedCount > archiveSelectionLimit" :aria-describedby="selectedCount > archiveSelectionLimit ? 'archive-selection-limit' : undefined" @click="startArchive()"><FileArchive :size="16" />打包下载</button>
               <button type="button" class="button button-white" :disabled="!selectedCount" @click="clearSelection">清除选择</button>
             </div>
             <p v-if="selectedCount > archiveSelectionLimit" id="archive-selection-limit" class="form-hint selection-hint">打包下载每次最多选择 {{ archiveSelectionLimit }} 项。</p>

@@ -297,6 +297,101 @@ async fn archive_downloads_extract_relative_paths_and_empty_directories() {
 }
 
 #[tokio::test]
+async fn archive_downloads_keep_selected_directory_or_common_parent_as_top_level() {
+    let fixture = Fixture::new();
+    let team = fixture.root.path().join("project/team");
+    for directory in ["docs/empty", "images", "other"] {
+        fs::create_dir_all(team.join(directory)).unwrap();
+    }
+    fixture.fixture("project/team/docs/readme.txt", "hello");
+    fixture.fixture("project/team/images/photo.png", [0, 12, 255]);
+    fixture.fixture("project/team/other/notes.txt", "not selected");
+    let cookie = fixture.login_cookie().await;
+    let cases = [
+        (
+            ["project/team/docs"].as_slice(),
+            "docs",
+            [
+                ("docs", true),
+                ("docs/empty", true),
+                ("docs/readme.txt", false),
+            ]
+            .as_slice(),
+        ),
+        (
+            ["project/team/docs/empty"].as_slice(),
+            "empty",
+            [("empty", true)].as_slice(),
+        ),
+        (
+            ["project/team/docs", "project/team/images"].as_slice(),
+            "archive",
+            [
+                ("team/docs", true),
+                ("team/docs/empty", true),
+                ("team/docs/readme.txt", false),
+                ("team/images", true),
+                ("team/images/photo.png", false),
+            ]
+            .as_slice(),
+        ),
+        (
+            ["project/team/docs/readme.txt", "project/team/docs"].as_slice(),
+            "archive",
+            [
+                ("team/docs", true),
+                ("team/docs/empty", true),
+                ("team/docs/readme.txt", false),
+            ]
+            .as_slice(),
+        ),
+    ];
+    for format in ["zip", "tar.gz"] {
+        for (paths, stem, expected) in cases {
+            let uri = start_archive(&fixture, &cookie, paths, format).await;
+            assert_eq!(
+                archive_outcome(&fixture, &cookie, &uri).await,
+                json!({"state":"ready", "filename":format!("{stem}.{format}")})
+            );
+            let response = fixture
+                .session_call(&cookie, "GET", &format!("{uri}/download"), None)
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let data = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+            let mut members: Vec<_> = if format == "zip" {
+                let mut zip = zip::ZipArchive::new(Cursor::new(data)).unwrap();
+                (0..zip.len())
+                    .map(|i| {
+                        let member = zip.by_index(i).unwrap();
+                        let name = member.name().unwrap();
+                        (name.trim_end_matches('/').to_owned(), member.is_dir())
+                    })
+                    .collect()
+            } else {
+                let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(data.as_ref()));
+                tar.entries()
+                    .unwrap()
+                    .map(|member| {
+                        let member = member.unwrap();
+                        let path = member.path().unwrap();
+                        (
+                            path.to_str().unwrap().trim_end_matches('/').to_owned(),
+                            member.header().entry_type().is_dir(),
+                        )
+                    })
+                    .collect()
+            };
+            members.sort_unstable();
+            let actual: Vec<_> = members
+                .iter()
+                .map(|(name, dir)| (name.as_str(), *dir))
+                .collect();
+            assert_eq!(actual, expected, "{paths:?} ({format})");
+        }
+    }
+}
+
+#[tokio::test]
 async fn archive_requires_own_current_cookie_session() {
     let fixture = Fixture::new();
     fixture.fixture("example", "private");
