@@ -378,8 +378,14 @@ watch(() => {
           <div v-else-if="!visibleEntries.length" class="list-state">
             <span class="state-icon"><Search v-if="filter.trim()" :size="30" /><FolderOpen v-else :size="33" :stroke-width="1.65" /></span>
             <h3>{{ filter.trim() ? '没有匹配的项目' : '这个目录还是空的' }}</h3>
-            <p>{{ filter.trim() ? '请换一个名称搜索，或清除当前筛选。' : '上传你已有的文件，或新建一个文件夹开始整理。' }}</p>
-            <div class="state-actions"><button v-if="filter.trim()" type="button" class="button button-soft" @click="filter = ''">清除筛选</button><button v-else type="button" class="button button-soft" @click="startOperation('new-folder')"><FolderPlus :size="17" />新建文件夹</button></div>
+            <p>{{ filter.trim() ? '请换一个名称搜索，或清除当前筛选。' : '上传你已有的文件，或新建文件夹、文件开始整理。' }}</p>
+            <div class="state-actions">
+              <button v-if="filter.trim()" type="button" class="button button-soft" @click="filter = ''">清除筛选</button>
+              <template v-else>
+                <button type="button" class="button button-soft" @click="startOperation('new-folder')"><FolderPlus :size="17" />新建文件夹</button>
+                <button type="button" class="button button-soft" @click="startOperation('new-file')"><FilePlus2 :size="17" />新建文件</button>
+              </template>
+            </div>
           </div>
           <table v-else-if="activeLayout === 'list'" class="file-table" :class="{ 'batch-mode': batchMode }">
             <colgroup><col v-if="batchMode" class="col-select" /><col class="col-name" /><col class="col-type" /><col class="col-size" /><col class="col-date" /><col class="col-action" /></colgroup>
