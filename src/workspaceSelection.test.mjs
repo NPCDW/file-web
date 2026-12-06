@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { computed, effectScope, ref, shallowRef } from 'vue'
+import { computed, effectScope, ref, shallowRef, watch } from 'vue'
 import { useWorkspaceSelection } from './workspaceSelection.ts'
 
 const items = ['alpha.txt', 'beta.txt', 'almanac'].map(name => ({ path: name, name }))
@@ -37,6 +37,93 @@ test('select all selects only current matches and a filter permanently drops hid
   assert.equal(selection.someSelected.value, true)
   assert.equal(selection.isSelected('beta.txt'), false)
   selection.selectVisible(false)
+  assert.equal(selection.selectedCount.value, 0)
+})
+
+test('replacing selection filters hidden and unknown paths without restoring them later', t => {
+  const { entries, filter, selection } = fixture(t)
+  filter.value = 'al'
+  selection.replaceSelection(['alpha.txt', 'beta.txt', 'missing.txt', 'almanac'])
+  assert.deepEqual(selection.selectedEntries.value.map(item => item.path), ['alpha.txt', 'almanac'])
+  assert.equal(selection.selectedCount.value, 2)
+  assert.equal(selection.isSelected('beta.txt'), false)
+  assert.equal(selection.isSelected('missing.txt'), false)
+  assert.equal(selection.allSelected.value, true)
+  assert.equal(selection.someSelected.value, false)
+  filter.value = ''
+  entries.value = [...items, { path: 'missing.txt', name: 'missing.txt' }]
+  assert.equal(selection.selectedCount.value, 2)
+  assert.equal(selection.isSelected('beta.txt'), false)
+  assert.equal(selection.isSelected('missing.txt'), false)
+  assert.equal(selection.allSelected.value, false)
+  assert.equal(selection.someSelected.value, true)
+})
+
+test('replacing selection deduplicates paths and keeps selected entries in visible order', t => {
+  const { selection } = fixture(t)
+  selection.replaceSelection(['beta.txt', 'alpha.txt', 'beta.txt', 'alpha.txt'])
+  assert.equal(selection.selectedCount.value, 2)
+  assert.deepEqual(selection.selectedEntries.value.map(item => item.path), ['alpha.txt', 'beta.txt'])
+  assert.equal(selection.allSelected.value, false)
+  assert.equal(selection.someSelected.value, true)
+})
+
+test('replacing selection accepts an iterable and publishes only the final replacement', t => {
+  const { selection } = fixture(t)
+  selection.selectVisible(true)
+  const updates = []
+  t.after(watch(selection.selectedEntries, entries => {
+    updates.push(entries.map(item => item.path))
+  }, { flush: 'sync' }))
+  selection.replaceSelection(new Set(['beta.txt']))
+  assert.deepEqual(updates, [['beta.txt']])
+  assert.equal(selection.selectedCount.value, 1)
+  assert.equal(selection.isSelected('alpha.txt'), false)
+  assert.equal(selection.isSelected('beta.txt'), true)
+  assert.equal(selection.isSelected('almanac'), false)
+})
+
+test('an invalid listing rejects replacement selection and does not restore it when valid again', t => {
+  const { valid, selection } = fixture(t)
+  selection.replaceSelection(items.map(item => item.path))
+  valid.value = false
+  selection.replaceSelection(['alpha.txt', 'beta.txt'])
+  assert.equal(selection.selectedCount.value, 0)
+  assert.deepEqual(selection.selectedEntries.value, [])
+  assert.equal(selection.isSelected('alpha.txt'), false)
+  assert.equal(selection.allSelected.value, false)
+  assert.equal(selection.someSelected.value, false)
+  valid.value = true
+  assert.equal(selection.selectedCount.value, 0)
+})
+
+test('an empty iterable clears replacement selection', t => {
+  const { selection } = fixture(t)
+  selection.replaceSelection(['alpha.txt', 'beta.txt'])
+  selection.replaceSelection(new Set())
+  assert.equal(selection.selectedCount.value, 0)
+  assert.deepEqual(selection.selectedEntries.value, [])
+  assert.equal(selection.isSelected('alpha.txt'), false)
+  assert.equal(selection.isSelected('beta.txt'), false)
+  assert.equal(selection.allSelected.value, false)
+  assert.equal(selection.someSelected.value, false)
+})
+
+test('replacement selection is pruned by filters, refreshed entries and directory changes', t => {
+  const { entries, filter, folder, selection } = fixture(t)
+  selection.replaceSelection(items.map(item => item.path))
+  filter.value = 'al'
+  assert.equal(selection.selectedCount.value, 2)
+  assert.equal(selection.isSelected('beta.txt'), false)
+  filter.value = ''
+  assert.equal(selection.selectedCount.value, 2)
+  assert.equal(selection.isSelected('beta.txt'), false)
+  entries.value = [items[0], items[1], { path: 'new', name: 'new' }]
+  assert.deepEqual(selection.selectedEntries.value.map(item => item.path), ['alpha.txt'])
+  assert.equal(selection.selectedCount.value, 1)
+  assert.equal(selection.isSelected('almanac'), false)
+  assert.equal(selection.isSelected('new'), false)
+  folder.value = 'another-directory'
   assert.equal(selection.selectedCount.value, 0)
 })
 

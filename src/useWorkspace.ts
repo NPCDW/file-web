@@ -3,6 +3,8 @@ import { api, ApiError, archiveDownloadUrl, messageOf, pathUrl, renewAuthEpoch, 
 import type { ArchiveFormat, Entry, Settings, SettingsPatch, TransferMode, TransferPolicy } from './api'
 import { collator, formatSize, joinPath, navigationPath, parentPath, routeEntry, textLimit, typeLabel, validateName, validatePath } from './files'
 import type { OpenIntent } from './files'
+import { canMoveEntries, isAncestorDirectory } from './useEntryDrag'
+import type { EntryTarget } from './useEntryDrag'
 import { uploadFolderContents } from './folderUpload'
 import { batchSummary, runBatch } from './workspaceBatch'
 import type { BatchMode, BatchOutcome } from './workspaceBatch'
@@ -27,7 +29,7 @@ type BatchForm = {
 type TransferForm = {
   kind: 'transfer'; mode: TransferMode; entries: Entry[]; from: string; batch: boolean; directory: string; name: string
   pending: boolean; error: string; target: string; progress: BatchProgress | null; outcomes: BatchOutcome[] | null
-  checks: TransferCheck[]; applyToAll: boolean
+  checks: TransferCheck[]; applyToAll: boolean; dropped: boolean
 }
 type ArchiveForm = { kind: 'archive'; entry?: Entry; paths: string[]; format: ArchiveFormat; error: string }
 type Dialog = Details | Preview | Editor | OperationForm | DeleteForm | BatchForm | TransferForm | ArchiveForm
@@ -494,10 +496,26 @@ export function useWorkspace() {
     if (from === path.value) void load()
   }
 
-  function startTransfer(mode: TransferMode, items: Entry[], batch: boolean) {
+  async function moveEntriesTo(items: Entry[], target: EntryTarget, batch: boolean) {
+    if (!active() || loading.value || listError.value || dialog.value || !items.length) return
+    const current = new Map(visibleEntries.value.map(entry => [entry.path, entry]))
+    const moving = items.flatMap(item => {
+      const entry = current.get(item.path)
+      return entry?.kind === item.kind ? [entry] : []
+    })
+    const ancestor = target.kind === 'directory' && isAncestorDirectory(path.value, target.path)
+    if ((!ancestor && current.get(target.path)?.kind !== target.kind) || moving.length !== items.length) return
+    if (!canMoveEntries(moving, target) || new Set(moving.map(entry => entry.path)).size !== moving.length) return
+    if (!batch && moving.length !== 1) return
+    if (batch && (selection.selectedCount.value !== moving.length || moving.some(entry => !selection.isSelected(entry.path)))) return
+    startTransfer('move', moving, batch, target.path, true)
+    await submitTransfer()
+  }
+
+  function startTransfer(mode: TransferMode, items: Entry[], batch: boolean, directory = path.value, dropped = false) {
     dialog.value = reactive<TransferForm>({
-      kind: 'transfer', mode, entries: items, from: path.value, batch, directory: '/' + path.value,
-      name: batch ? '' : items[0].name, pending: false, error: '', target: '', progress: null, outcomes: null, checks: [], applyToAll: true,
+      kind: 'transfer', mode, entries: items, from: path.value, batch, directory: '/' + directory,
+      name: batch ? '' : items[0].name, pending: false, error: '', target: '', progress: null, outcomes: null, checks: [], applyToAll: true, dropped,
     })
   }
 
@@ -560,6 +578,10 @@ export function useWorkspace() {
     if (stop === 'unknown') panel.error = '请求中断，已停止后续操作，不会自动重试。'
     panel.outcomes = outcomes
     if (panel.batch) selection.clearSelection()
+    if (panel.dropped && outcomes.every(item => item.state === 'succeeded')) {
+      flash(`已移动 ${outcomes.length} 项到 ${panel.directory}。`)
+      closeDialog()
+    }
   }
 
   function openTransferTarget() {
@@ -782,7 +804,7 @@ export function useWorkspace() {
     session, token, loginBusy, loginError, loginNotice, logoutBusy, path, entries, loading, listError, filter,
     settings, settingsLoading, settingsError, settingsSaving, loadSettings, updateSettings, addShortcut,
     sort, crumbs, visibleEntries, directoryCount, dialog, dialogBusy, dirty, upload, uploadFailures, downloading, toast,
-    ...selection, startBatch, submitBatch, submitTransfer, transferConflicts, pendingTransferConflicts, transferConflict,
+    ...selection, startBatch, submitBatch, moveEntriesTo, submitTransfer, transferConflicts, pendingTransferConflicts, transferConflict,
     resolveTransferConflict, openTransferTarget, archiveTask, startArchive, submitArchive, archiveDownloadStarted, dismissArchive,
     connect, disconnect, load, navigate, changeSort, openEntry, openDetails, confirmOpen, mediaFailed, saveEditor, startOperation, submitOperation,
     startDelete, confirmDelete, closeDialog, uploadFiles, uploadFolder, download, flash,

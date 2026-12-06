@@ -31,10 +31,16 @@ export function useWorkspaceSelection(
     paths.value = next
   }
 
+  function replaceSelection(nextPaths: Iterable<string>) {
+    if (!valid()) return
+    const visiblePaths = new Set(visible().map(entry => entry.path))
+    paths.value = new Set([...nextPaths].filter(path => visiblePaths.has(path)))
+  }
+
   function selectVisible(checked: boolean) {
     if (!checked) return clearSelection()
     if (valid()) paths.value = new Set(visible().map(entry => entry.path))
   }
 
-  return { selectedEntries, selectedCount, allSelected, someSelected, isSelected: (path: string) => paths.value.has(path), toggleSelection, selectVisible, clearSelection }
+  return { selectedEntries, selectedCount, allSelected, someSelected, isSelected: (path: string) => paths.value.has(path), toggleSelection, replaceSelection, selectVisible, clearSelection }
 }

@@ -177,9 +177,6 @@ code, pre { font-family: ui-monospace, SFMono-Regular, Consolas, 'Liberation Mon
 .eyebrow span { width: 7px; height: 7px; box-shadow: 0 0 0 3px #6b55df20; margin-left: 3px; }
 .page-intro h1 { margin-top: 5px; line-height: 1.26; font-size: clamp(29px, 3.2vw, 42px); letter-spacing: -.025em; overflow-wrap: anywhere; }
 .page-intro p { margin-top: 7px; color: var(--muted); }
-.intro-actions { display: grid; justify-items: end; gap: 5px; min-width: 0; padding-bottom: 2px; }
-.intro-action-buttons { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 9px; }
-.intro-actions .form-hint { margin-top: 0; text-align: right; }
 
 .file-panel { border: 1px solid var(--line); border-radius: 17px; background: var(--surface); box-shadow: var(--shadow); }
 .list-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 17px 19px; }
@@ -326,23 +323,22 @@ body:has(.dialog[open]) { overflow: hidden; }
 .shortcut-list code { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 
 .list-toolbar, .list-tools { flex-wrap: wrap; }
-.batch-toggle { min-height: 35px; padding: 5px 10px; font-size: 12px; }
+.toolbar-action, .selection-actions .button { min-height: 37px; padding: 6px 10px; gap: 6px; font-size: 13px; }
+.toolbar-action.button-primary .button-chevron { color: inherit; }
+.create-menu, .upload-menu { left: 0; right: auto; }
 .layout-switch { display: inline-flex; padding: 2px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface-soft); }
 .layout-switch .icon-button { width: 32px; height: 31px; border-radius: 6px; }
 .layout-switch .icon-button[aria-pressed='true'], .mobile-settings[aria-pressed='true'] { background: var(--accent-soft); color: var(--accent-strong); }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-.selection-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 0 19px 11px; }
-.select-visible { display: inline-flex; align-items: center; gap: 7px; cursor: pointer; }
-.selection-checkbox { width: 17px; height: 17px; margin: 0; vertical-align: middle; flex: none; accent-color: var(--primary); cursor: pointer; }
-.selection-count { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
-.selection-actions { display: flex; flex-wrap: wrap; gap: 5px; margin-inline-start: auto; }
-.selection-actions .button { min-height: 33px; gap: 5px; padding: 4px 8px; font-size: 12px; }
+.selection-count { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.selection-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
 .selection-delete:not(:disabled) { color: var(--danger); }
-.selection-hint { flex-basis: 100%; text-align: right; }
-.col-select { width: 46px; }
-.file-table .cell-select { text-align: center; padding: 0; }
+.file-entries { position: relative; user-select: none; }
+.batch-mode .file-table tbody tr, .batch-mode .entry-tile { cursor: pointer; }
+.selection-rectangle { position: absolute; z-index: 7; pointer-events: none; border: 1px solid var(--focus); background: color-mix(in srgb, var(--accent) 16%, transparent); }
 .file-table tbody .entry-selected { background: var(--accent-soft); }
 .file-table tbody .entry-selected:hover { background: var(--accent-soft-hover); }
+.entry-name[draggable='true'] { cursor: grab; }
 .list-sort { display: flex; align-items: center; gap: 7px; padding: 0 19px 10px; color: var(--muted); font-size: 12px; }
 .list-sort-table { display: none; }
 .list-sort select { max-width: 100%; padding: 5px; border: 1px solid var(--strong-line); border-radius: 7px; background: var(--surface); color: var(--ink); font: inherit; }
@@ -353,12 +349,12 @@ body:has(.dialog[open]) { overflow: hidden; }
 .entry-tile { min-width: 0; position: relative; display: flex; align-items: center; gap: 3px; padding: 5px 6px; border: 1px solid var(--line); border-radius: 11px; background: var(--surface); }
 .entry-tile:hover, .entry-tile:focus-within { border-color: var(--strong-line); background: var(--surface-hover); }
 .entry-tile.entry-selected { border-color: var(--focus); background: var(--accent-soft); }
+.file-table tbody .entry-drop-target, .file-table tbody .entry-drop-target:hover, .entry-tile.entry-drop-target, .crumb-button.entry-drop-target { outline: 2px solid var(--focus); outline-offset: -2px; background: var(--accent-soft-hover); }
 .entry-tile:has(.row-menu) { z-index: 6; }
 .entry-tile .entry-name { flex: 1; min-width: 0; }
 .entry-tile .entry-name small { display: block; overflow: hidden; text-overflow: ellipsis; color: var(--muted); font-size: 11px; font-weight: 400; }
 .entry-tiles .row-actions .icon-button { width: 29px; height: 31px; }
 .entry-tiles-grid .entry-tile { display: grid; align-items: end; padding: 8px; }
-.entry-tiles-grid .tile-selection { position: absolute; z-index: 1; inset-block-start: 9px; inset-inline-start: 9px; }
 .entry-tiles-grid .entry-name { width: 100%; display: grid; justify-items: center; gap: 7px; padding: 5px 0; text-align: center; }
 .entry-tiles-grid .entry-name > span:last-child { max-width: 100%; }
 .entry-tiles-grid .file-icon { width: 52px; height: 52px; border-radius: 13px; }
@@ -388,12 +384,6 @@ body:has(.dialog[open]) { overflow: hidden; }
 @media (max-width: 515px) {
   .page-intro { flex-wrap: wrap; }
   .intro-text { width: 100%; }
-  .intro-actions { justify-items: start; padding: 0; }
-  .intro-action-buttons { justify-content: flex-start; }
-  .intro-actions .form-hint { text-align: left; }
-  .selection-bar { padding-inline: 10px; }
-  .selection-actions { flex-basis: 100%; margin-inline-start: 0; }
-  .selection-hint { text-align: left; }
   .list-toolbar { padding: 12px 10px; gap: 6px; }
   .list-label, .list-tools { gap: 5px; }
   .list-label h2 { font-size: 14px; }
@@ -404,9 +394,7 @@ body:has(.dialog[open]) { overflow: hidden; }
   .col-date, .file-table .cell-date { display: none; }
   .col-size { width: 69px; }
   .col-action { width: 78px; }
-  .col-select { width: 34px; }
   .file-table .cell-name { padding-left: 10px; }
-  .file-table.batch-mode .cell-name { padding-left: 0; }
   .file-table .cell-action { padding-right: 6px; }
   .file-table td.cell-size, .file-table th.cell-size { padding-inline: 4px; }
   .entry-name { gap: 6px; }
