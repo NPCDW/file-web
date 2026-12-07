@@ -59,13 +59,14 @@ const { rectangle: selectionRectangle, start: startMarquee, click: marqueeClick,
   () => selectedEntries.value.map(entry => entry.path), replaceSelection, () => setBatchMode(true),
 )
 const {
-  targetPath: dropTarget, canDrag, start: dragEntry, over: dragOverEntry, leave: dragLeaveEntry,
-  drop: dropEntries, cancel: cancelEntryDrag, click: dragClick, resetClick: resetDragClick,
+  targetPath: dropTarget, preview: dragPreview, dragging: entryDragging, canDrag,
+  start: startEntryDrag, cancel: cancelEntryDrag, click: dragClick, resetClick: resetDragClick,
 } = useEntryDrag(
   () => visibleEntries.value, () => selectedEntries.value, () => batchMode.value,
   () => !loading.value && !listError.value && !dialog.value && session.value === 'active' && !showSettings.value,
   (items, target, batch) => { void moveEntriesTo(items, target, batch) },
   () => path.value,
+  () => { cancelMarquee(); dismissMenu() },
 )
 const archiveDisabled = computed(() => loading.value || archiveTask.value?.state === 'preparing')
 const dialogFullscreen = ref(false)
@@ -150,11 +151,6 @@ function onWorkspaceClick(event: MouseEvent) {
 }
 function onWorkspaceKey(event: KeyboardEvent) {
   if (menu.value && event.key === 'Escape') { event.preventDefault(); dismissMenu(true) }
-}
-function onEntryDragStart(event: DragEvent, entry: Entry) {
-  cancelMarquee()
-  dismissMenu()
-  dragEntry(event, entry)
 }
 function dialogShortcut(event: KeyboardEvent) {
   if (dialog.value?.kind === 'editor' && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
@@ -312,7 +308,7 @@ watch(() => {
     <span v-else role="status">正在加载工作台设置…</span>
   </main>
 
-  <div v-else class="workspace" @pointerdown.capture="resetDragClick" @click.capture="dragClick" @click="onWorkspaceClick" @keydown="onWorkspaceKey">
+  <div v-else class="workspace" :class="{ 'entry-dragging': entryDragging }" @pointerdown.capture="resetDragClick" @click.capture="dragClick" @click="onWorkspaceClick" @keydown="onWorkspaceKey">
     <a class="skip-link" href="#main-content">跳转到{{ showSettings ? '设置' : '文件列表' }}</a>
     <aside class="sidebar" aria-label="工作区侧栏">
       <div class="brand"><BrandMark /><span><strong>栖格文件</strong><small>文件工作台</small></span></div>
@@ -364,9 +360,6 @@ watch(() => {
         <WorkspaceNavigation
           class="file-topbar" :crumbs="crumbs" :path="path" :drop-target="dropTarget" :logout-busy="logoutBusy"
           @browse="load" @navigate="navigate" @settings="switchPage" @logout="disconnect"
-          @dragover="(event, path) => dragOverEntry(event, { path, kind: 'directory' })"
-          @dragleave="(event, path) => dragLeaveEntry(event, { path, kind: 'directory' })"
-          @drop="(event, path) => dropEntries(event, { path, kind: 'directory' })"
         />
         <section class="file-panel" aria-labelledby="list-title" :aria-busy="loading">
           <header class="list-toolbar">
@@ -428,7 +421,7 @@ watch(() => {
               </template>
             </div>
           </div>
-          <div v-else ref="fileEntries" class="file-entries" :class="{ 'batch-mode': batchMode }" @pointerdown="startMarquee" @click.capture="marqueeClick">
+          <div v-else ref="fileEntries" class="file-entries" :class="{ 'batch-mode': batchMode }" @pointerdown="startMarquee" @click.capture="marqueeClick" @dragstart.prevent>
             <table v-if="activeLayout === 'list'" class="file-table">
               <colgroup><col class="col-name" /><col class="col-type" /><col class="col-size" /><col class="col-date" /><col v-if="!batchMode" class="col-action" /></colgroup>
               <thead><tr>
@@ -438,8 +431,8 @@ watch(() => {
                 <th v-if="!batchMode" class="cell-action" scope="col">操作</th>
               </tr></thead>
               <tbody>
-                <tr v-for="entry in visibleEntries" :key="entry.path" :data-entry-path="entry.path" :class="{ 'entry-selected': batchMode && isSelected(entry.path), 'entry-drop-target': dropTarget === entry.path }" @dragover="dragOverEntry($event, entry)" @dragleave="dragLeaveEntry($event, entry)" @drop="dropEntries($event, entry)" @click="selectEntry($event, entry)">
-                  <td class="cell-name"><button type="button" class="entry-name" :draggable="canDrag(entry)" @dragstart.stop="onEntryDragStart($event, entry)" @dragend="cancelEntryDrag" :title="entry.name" :aria-pressed="batchMode ? isSelected(entry.path) : undefined" @click.stop="activateEntry($event, entry)"><FileIcon :entry="entry" /><span>{{ entry.name }}<small class="mobile-file-meta" aria-hidden="true">{{ typeLabel(entry) }}</small></span></button></td>
+                <tr v-for="entry in visibleEntries" :key="entry.path" :data-entry-path="entry.path" :class="{ 'entry-selected': batchMode && isSelected(entry.path), 'entry-drop-target': dropTarget === entry.path }" @click="selectEntry($event, entry)">
+                  <td class="cell-name"><button type="button" class="entry-name" :data-entry-draggable="canDrag(entry) ? 'true' : undefined" :title="entry.name" :aria-pressed="batchMode ? isSelected(entry.path) : undefined" @pointerdown="startEntryDrag($event, entry)" @click.stop="activateEntry($event, entry)"><FileIcon :entry="entry" /><span>{{ entry.name }}<small class="mobile-file-meta" aria-hidden="true">{{ typeLabel(entry) }}</small></span></button></td>
                   <td class="cell-type">{{ typeLabel(entry) }}</td>
                   <td class="cell-size">{{ entry.kind === 'directory' ? '—' : formatSize(entry.size) }}</td>
                   <td class="cell-date">{{ formatDate(entry.modifiedAt) }}</td>
@@ -448,8 +441,8 @@ watch(() => {
               </tbody>
             </table>
             <ul v-else class="entry-tiles" :class="`entry-tiles-${activeLayout}`" aria-label="文件列表">
-              <li v-for="entry in visibleEntries" :key="entry.path" :data-entry-path="entry.path" class="entry-tile" :class="{ 'entry-selected': batchMode && isSelected(entry.path), 'entry-drop-target': dropTarget === entry.path }" @dragover="dragOverEntry($event, entry)" @dragleave="dragLeaveEntry($event, entry)" @drop="dropEntries($event, entry)" @click="selectEntry($event, entry)">
-                <button type="button" class="entry-name" :draggable="canDrag(entry)" @dragstart.stop="onEntryDragStart($event, entry)" @dragend="cancelEntryDrag" :title="entry.name" :aria-pressed="batchMode ? isSelected(entry.path) : undefined" @click.stop="activateEntry($event, entry)">
+              <li v-for="entry in visibleEntries" :key="entry.path" :data-entry-path="entry.path" class="entry-tile" :class="{ 'entry-selected': batchMode && isSelected(entry.path), 'entry-drop-target': dropTarget === entry.path }" @click="selectEntry($event, entry)">
+                <button type="button" class="entry-name" :data-entry-draggable="canDrag(entry) ? 'true' : undefined" :title="entry.name" :aria-pressed="batchMode ? isSelected(entry.path) : undefined" @pointerdown="startEntryDrag($event, entry)" @click.stop="activateEntry($event, entry)">
                   <FileIcon :entry="entry" />
                   <span>{{ entry.name }}<small>{{ typeLabel(entry) }}{{ entry.kind === 'file' ? ` · ${formatSize(entry.size)}` : '' }}</small></span>
                 </button>
@@ -462,6 +455,11 @@ watch(() => {
         </section>
         </template>
       </main>
+    </div>
+    <div v-if="dragPreview" class="entry-drag-preview" aria-hidden="true" :style="{ transform: `translate3d(${dragPreview.x + 14}px, ${dragPreview.y + 14}px, 0)` }">
+      <FileIcon :entry="dragPreview.entry" />
+      <span class="entry-drag-name">{{ dragPreview.entry.name }}</span>
+      <span v-if="dragPreview.count > 1" class="count">{{ dragPreview.count }} 项</span>
     </div>
 
     <DialogFrame v-if="dialog" :title="dialogTitle" :subtitle="dialogSubtitle" :entry="dialogEntry" :busy="dialogBusy" :wide="fullscreenable" :fullscreenable="fullscreenable" :fullscreen="dialogFullscreen" @toggle-fullscreen="dialogFullscreen = !dialogFullscreen" @close="closeDialog()" @keydown.capture="dialogShortcut">

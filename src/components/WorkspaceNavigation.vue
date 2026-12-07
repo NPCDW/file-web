@@ -10,12 +10,7 @@ const { showSettings, crumbs = [], path, dropTarget } = defineProps<{
   dropTarget?: string
   logoutBusy: boolean
 }>()
-const emit = defineEmits<{
-  browse: [path: string]; navigate: [path: string]; settings: [open: boolean]; logout: []
-  dragover: [event: DragEvent, path: string]
-  dragleave: [event: DragEvent, path: string]
-  drop: [event: DragEvent, path: string]
-}>()
+const emit = defineEmits<{ browse: [path: string]; navigate: [path: string]; settings: [open: boolean]; logout: [] }>()
 
 const editing = ref(false)
 const draft = ref('')
@@ -70,10 +65,10 @@ watch(() => path, () => { void stopEditing() })
       </form>
       <nav v-else aria-label="当前位置" class="breadcrumb">
         <ol>
-          <li><button v-if="showSettings || crumbs.length" type="button" class="crumb-button" :class="{ 'entry-drop-target': dropTarget === '' }" @dragover="emit('dragover', $event, '')" @dragleave="emit('dragleave', $event, '')" @drop="emit('drop', $event, '')" @click="showSettings ? emit('settings', false) : emit('browse', '')"><Home :size="15" aria-hidden="true" />我的文件</button><span v-else aria-current="page"><Home :size="15" aria-hidden="true" />我的文件</span></li>
+          <li><button v-if="showSettings || crumbs.length" type="button" class="crumb-button" :class="{ 'entry-drop-target': !showSettings && dropTarget === '' }" :data-drop-path="showSettings ? undefined : ''" @click="showSettings ? emit('settings', false) : emit('browse', '')"><Home :size="15" aria-hidden="true" />我的文件</button><span v-else aria-current="page"><Home :size="15" aria-hidden="true" />我的文件</span></li>
           <li v-if="showSettings"><ChevronRight :size="14" class="crumb-separator" aria-hidden="true" /><span aria-current="page">设置</span></li>
           <li v-for="(crumb, index) in crumbs" :key="crumb.path"><ChevronRight :size="14" class="crumb-separator" aria-hidden="true" />
-            <button v-if="index < crumbs.length - 1" type="button" class="crumb-button" :class="{ 'entry-drop-target': dropTarget === crumb.path }" :title="crumb.name" @dragover="emit('dragover', $event, crumb.path)" @dragleave="emit('dragleave', $event, crumb.path)" @drop="emit('drop', $event, crumb.path)" @click="emit('browse', crumb.path)">{{ crumb.name }}</button>
+            <button v-if="index < crumbs.length - 1" type="button" class="crumb-button" :class="{ 'entry-drop-target': dropTarget === crumb.path }" :data-drop-path="crumb.path" :title="crumb.name" @click="emit('browse', crumb.path)">{{ crumb.name }}</button>
             <span v-else aria-current="page" :title="crumb.name">{{ crumb.name }}</span>
           </li>
         </ol>

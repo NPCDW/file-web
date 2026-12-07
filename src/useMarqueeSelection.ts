@@ -111,7 +111,7 @@ export function useMarqueeSelection(
     const view = element?.ownerDocument.defaultView
     if (!element || !view || !enabled() || event.pointerType !== 'mouse' || event.button !== 0 || !event.isPrimary) return
     const target = event.target as HTMLElement
-    if (target.closest('thead, .row-actions, [draggable="true"]')) return
+    if (target.closest('thead, .row-actions, [data-entry-draggable="true"]')) return
     cancel()
     suppressClick = false
     const origin = { x: event.clientX, y: event.clientY }

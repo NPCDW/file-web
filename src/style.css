@@ -338,7 +338,11 @@ body:has(.dialog[open]) { overflow: hidden; }
 .selection-rectangle { position: absolute; z-index: 7; pointer-events: none; border: 1px solid var(--focus); background: color-mix(in srgb, var(--accent) 16%, transparent); }
 .file-table tbody .entry-selected { background: var(--accent-soft); }
 .file-table tbody .entry-selected:hover { background: var(--accent-soft-hover); }
-.entry-name[draggable='true'] { cursor: grab; }
+body:has(.entry-dragging), .entry-dragging, .entry-dragging * { cursor: grabbing !important; }
+.entry-drag-preview { position: fixed; z-index: 25; left: 0; top: 0; pointer-events: none; display: inline-flex; align-items: center; gap: 8px; max-width: min(260px, calc(100vw - 24px)); padding: 6px 10px 6px 7px; border: 1px solid var(--strong-line); border-radius: 10px; background: var(--surface); box-shadow: var(--overlay-shadow); font-size: 13px; font-weight: 650; }
+.entry-drag-preview .file-icon { width: 28px; height: 28px; border-radius: 7px; }
+.entry-drag-preview .file-icon svg { width: 15px; height: 15px; }
+.entry-drag-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .list-sort { display: flex; align-items: center; gap: 7px; padding: 0 19px 10px; color: var(--muted); font-size: 12px; }
 .list-sort-table { display: none; }
 .list-sort select { max-width: 100%; padding: 5px; border: 1px solid var(--strong-line); border-radius: 7px; background: var(--surface); color: var(--ink); font: inherit; }

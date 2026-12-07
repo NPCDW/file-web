@@ -181,9 +181,9 @@ test('touch, non-primary pointers, right clicks, table headers and disabled mode
   assert.equal(f.control.rectangle.value, undefined)
 })
 
-test('draggable entry names and row action controls leave their gestures to native dragging and actions', t => {
+test('draggable entry names and row action controls leave their gestures to entry dragging and actions', t => {
   const f = fixture(t, ['beta.txt'])
-  for (const selector of ['[draggable="true"]', '.row-actions']) {
+  for (const selector of ['[data-entry-draggable="true"]', '.row-actions']) {
     const target = { closest: query => query.split(', ').includes(selector) ? {} : null }
     f.down(15, 15, { target })
     f.move(95, 55)
@@ -200,7 +200,7 @@ test('draggable entry names and row action controls leave their gestures to nati
 })
 
 test('a new header, draggable entry, action click or touch tap is not swallowed after a canceled drag releases elsewhere', t => {
-  const targets = ['thead', '[draggable="true"]', '.row-actions'].map(selector => ({
+  const targets = ['thead', '[data-entry-draggable="true"]', '.row-actions'].map(selector => ({
     target: { closest: query => query.split(', ').includes(selector) ? {} : null },
   }))
   for (const options of [...targets, { pointerType: 'touch' }]) {
