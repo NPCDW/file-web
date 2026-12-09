@@ -152,40 +152,37 @@ function assertCanceled(f) {
   assert.equal(f.captures.size, 0)
 }
 
-test('move eligibility requires supported sources and a directory outside every source', () => {
-  assert.equal(canMoveEntries(Object.freeze([file, folder]), destination), true)
+test('every kind can move into a directory outside the sources', () => {
+  assert.equal(canMoveEntries(Object.freeze([file, folder, link, special]), destination), true)
   assert.equal(canMoveEntries([folder], neighbor), true)
   assert.equal(canMoveEntries([file], entry('', 'directory')), true)
   assert.equal(canMoveEntries([], destination), false)
   for (const target of [file, link, special]) assert.equal(canMoveEntries([folder], target), false)
-  for (const source of [link, special]) {
-    assert.equal(canMoveEntries([source], destination), false)
-    assert.equal(canMoveEntries([file, source], destination), false)
-  }
+  for (const source of [link, special]) assert.equal(canMoveEntries([source], destination), true)
   for (const [items, target] of [
     [[file], entry(file.path, 'directory')], [[folder], folder], [[folder], descendant],
     [[file, folder], descendant], [[file, destination], destination],
   ]) assert.equal(canMoveEntries(items, target), false)
 })
 
-test('normal drags allow only current files and directories, regardless of selection', t => {
+test('normal drags allow every current entry, regardless of selection', t => {
   const f = fixture(t, { selected: [link] })
   assert.equal(isShallow(f.control.targetPath), true)
   assert.equal(isShallow(f.control.preview), true)
-  for (const item of [file, folder]) assert.equal(f.control.canDrag({ ...item }), true)
-  for (const item of [link, special, entry('missing'), entry(file.path, 'directory')]) {
+  for (const item of [file, folder, link, special]) assert.equal(f.control.canDrag({ ...item }), true)
+  for (const item of [entry('missing'), entry(file.path, 'directory'), entry(link.path, 'other')]) {
     assert.equal(f.control.canDrag(item), false)
   }
   f.state.enabled = false
   assert.equal(f.control.canDrag(file), false)
 })
 
-test('batch drags require the grabbed item and every selected source to remain eligible', t => {
-  const f = fixture(t, { batch: true, selected: [file, folder] })
-  assert.equal(f.control.canDrag(file), true)
-  assert.equal(f.control.canDrag(folder), true)
+test('batch drags require a selected handle and every selected source to be current', t => {
+  const items = [file, folder, link, special]
+  const f = fixture(t, { batch: true, selected: items })
+  for (const item of items) assert.equal(f.control.canDrag(item), true)
   assert.equal(f.control.canDrag(destination), false)
-  for (const selected of [[], [file, link], [file, special], [file, entry('missing')], [file, entry(folder.path)]]) {
+  for (const selected of [[], [file, entry('missing')], [file, entry(folder.path)], [file, entry(special.path, 'symlink')]]) {
     f.state.selected = selected
     assert.equal(f.control.canDrag(file), false)
   }
@@ -229,9 +226,9 @@ test('crossing the drag threshold activates grabbing state, preview and drop tar
 })
 
 test('batch drops snapshot every selected entry in order and expose count in preview', t => {
-  for (const selected of [[folder, file], [file]]) {
+  for (const selected of [[folder, link, file, special], [link]]) {
     const f = fixture(t, { batch: true, selected })
-    f.down(file)
+    f.down(selected.at(-1))
     f.move(destination, 25, 25)
     assert.equal(f.control.preview.value?.count, selected.length)
     assert.deepEqual(f.control.preview.value?.entry, selected[0])
@@ -242,12 +239,12 @@ test('batch drops snapshot every selected entry in order and expose count in pre
   }
 })
 
-test('navigation drops move files, folders and full batches into ancestors and root', t => {
+test('navigation drops move every source kind and full batches into ancestors and root', t => {
   const directory = '项目/资料/当前目录'
-  const sources = [entry(`${directory}/报告.txt`), entry(`${directory}/文件夹`, 'directory')]
+  const sources = [file, folder, link, special].map(item => entry(`${directory}/${item.name}`, item.kind))
   for (const path of ['', '项目', '项目/资料']) {
     const target = { path, kind: 'directory', navigation: true, nested: true }
-    for (const [items, batch] of [[[sources[0]], false], [[sources[1]], false], [sources, true], [[sources[0]], true]]) {
+    for (const [items, batch] of [...sources.map(item => [[item], false]), [sources, true], [[sources[0]], true]]) {
       const f = fixture(t, { directory, entries: sources, selected: items, batch })
       f.down(items[0])
       assert.equal(f.move(target).defaultPrevented, true)
@@ -319,9 +316,10 @@ test('navigation drops revalidate the directory, sources and full batch at relea
 
 test('invalid starts, touch, non-primary pointers and right clicks never install listeners', t => {
   const cases = [
-    { item: link }, { item: special }, { item: entry('missing') }, { item: entry(file.path, 'directory') },
+    { item: entry('missing') }, { item: entry(file.path, 'directory') },
     { enabled: false }, { batch: true }, { batch: true, selected: [folder] },
-    { batch: true, selected: [file, link] }, { batch: true, selected: [file, special] },
+    { item: link, batch: true, selected: [file, special] },
+    { item: special, batch: true, selected: [link, entry(special.path, 'file')] },
     { batch: true, selected: [file, entry('missing')] },
     { batch: true, selected: [file, entry(folder.path)] },
     { pointer: { pointerType: 'touch' } }, { pointer: { isPrimary: false } }, { pointer: { button: 2 } },

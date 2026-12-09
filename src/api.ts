@@ -32,7 +32,7 @@ interface TextFile { text: string; version: string }
 
 export type TransferMode = 'move' | 'copy'
 export type TransferConflict = 'file' | 'directory' | 'self' | 'other'
-export type TransferPolicy = 'overwrite' | 'rename' | 'merge-overwrite' | 'merge-rename'
+export type TransferPolicy = 'overwrite' | 'rename'
 
 export type ArchiveFormat = 'zip' | 'tar.gz'
 export type ArchiveStatus = { state: 'preparing' } | { state: 'ready'; filename: string } | { state: 'failed'; error: string }
@@ -58,7 +58,7 @@ const errors: Record<number, string> = {
   404: '找不到该文件或目录，可能已被移动或删除。',
   409: '目标已存在或文件已被更改。',
   413: '文件超出服务器允许的大小。',
-  415: '服务器不支持这种文件格式。',
+  415: '此操作不支持该文件类型。',
   422: '服务器无法处理此文件或路径。',
   500: '服务器遇到了问题，请稍后重试。',
   502: '无法连接到文件服务。',

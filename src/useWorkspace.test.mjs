@@ -35,7 +35,9 @@ const file = entry(`${from}/报告.txt`)
 const folder = entry(`${from}/资料`, 'directory')
 const extra = entry(`${from}/额外.txt`)
 const target = entry(`${from}/收件 箱`, 'directory')
-const rows = [file, folder, extra, target]
+const link = entry(`${from}/link`, 'symlink')
+const special = entry(`${from}/fifo`, 'other')
+const rows = [file, folder, extra, target, link, special]
 const destination = item => `${target.path}/${item.name}`
 const calls = method => api[method].mock.calls.map(call => call.arguments)
 const selected = workspace => workspace.selectedEntries.value.map(item => item.path)
@@ -97,7 +99,7 @@ async function fixture(t, { directory = from, listing = rows } = {}) {
 
 test('dropped single, full batch and one-item batch moves keep selection until execution and refresh automatically', async t => {
   const workspace = await fixture(t)
-  for (const [items, batch] of [[[file], false], [[file, folder, extra], true], [[folder], true]]) {
+  for (const [items, batch] of [[[file], false], [[link], false], [[special], false], [[file, folder, link, special], true], [[folder], true]]) {
     workspace.entries.value = [...rows]
     workspace.replaceSelection(batch ? items.map(item => item.path) : [])
     const before = selected(workspace)
@@ -233,6 +235,98 @@ test('one unresolved conflict blocks every move and preserves batch selection un
   assert.equal(workspace.toast.value.error, false)
 })
 
+test('directory conflicts only allow random rename or cancel for both move and copy, while file conflicts still allow overwrite', async t => {
+  const workspace = await fixture(t)
+  t.mock.method(api, 'copy', async (_source, path) => entry(path, 'directory'))
+  for (const mode of ['move', 'copy']) {
+    for (const method of ['checkTransfer', 'move', 'copy', 'list']) api[method].mock.resetCalls()
+    api.checkTransfer.mock.mockImplementation(async () => ({ conflict: 'directory' }))
+
+    workspace.startOperation(mode, folder)
+    workspace.dialog.value.directory = '/' + target.path
+    await workspace.submitTransfer()
+    assert.equal(workspace.transferConflict.value.conflict, 'directory')
+    workspace.resolveTransferConflict('overwrite')
+    workspace.resolveTransferConflict('merge-overwrite')
+    assert.equal(workspace.transferConflict.value.conflict, 'directory')
+    workspace.closeDialog()
+    assert.equal(workspace.dialog.value, null)
+    assert.deepEqual(calls(mode), [])
+
+    workspace.startOperation(mode, folder)
+    workspace.dialog.value.directory = '/' + target.path
+    const renamed = `${target.path}/资料 (random)`
+    api[mode].mock.mockImplementation(async () => entry(renamed, 'directory'))
+    await workspace.submitTransfer()
+    workspace.resolveTransferConflict('rename')
+    await settle(() => Boolean(workspace.dialog.value?.outcomes))
+    assert.deepEqual(calls(mode), [[folder.path, destination(folder), false, 'rename']])
+    assert.equal(workspace.dialog.value.outcomes[0].destination, renamed)
+    workspace.closeDialog()
+    await settle(() => !workspace.loading.value)
+  }
+
+  for (const method of ['checkTransfer', 'copy', 'list']) api[method].mock.resetCalls()
+  api.checkTransfer.mock.mockImplementation(async () => ({ conflict: 'file' }))
+  api.copy.mock.mockImplementation(async (_source, path) => entry(path))
+  workspace.startOperation('copy', file)
+  workspace.dialog.value.directory = '/' + target.path
+  await workspace.submitTransfer()
+  assert.equal(workspace.transferConflict.value.conflict, 'file')
+  workspace.resolveTransferConflict('overwrite')
+  await settle(() => Boolean(workspace.dialog.value?.outcomes))
+  assert.deepEqual(calls('copy'), [[file.path, destination(file), false, 'overwrite']])
+  workspace.closeDialog()
+  await settle(() => !workspace.loading.value)
+})
+
+test('symlinks and special files can be copied individually', async t => {
+  const workspace = await fixture(t)
+  for (const item of [link, special]) {
+    for (const method of ['checkTransfer', 'copy']) api[method].mock.resetCalls()
+    api.copy.mock.mockImplementation(async (_source, path) => entry(path, item.kind))
+    workspace.startOperation('copy', item)
+    workspace.dialog.value.directory = '/' + target.path
+    await workspace.submitTransfer()
+    assert.deepEqual(calls('checkTransfer'), [['copy', item.path, destination(item)]])
+    assert.deepEqual(calls('copy'), [[item.path, destination(item), false, undefined]])
+    assert.deepEqual(workspace.dialog.value.outcomes, [{ path: item.path, state: 'succeeded', destination: destination(item) }])
+    workspace.closeDialog()
+    await settle(() => !workspace.loading.value)
+  }
+})
+
+for (const phase of ['preflight', 'write']) {
+  test(`mixed batch copy reports a ${phase} permission denial only for the rejected item`, async t => {
+    const device = entry(`${from}/device`, 'other')
+    const items = [file, folder, link, special, device]
+    const workspace = await fixture(t, { listing: [...items, target] })
+    const error = '没有权限复制此设备。'
+    api.checkTransfer.mock.mockImplementation(async (_mode, source) => {
+      if (phase === 'preflight' && source === device.path) throw new ApiError(403, error)
+      return { conflict: null }
+    })
+    api.copy.mock.mockImplementation(async (source, path) => {
+      if (source === device.path) throw new ApiError(403, error)
+      return entry(path, items.find(item => item.path === source).kind)
+    })
+
+    workspace.replaceSelection(items.map(item => item.path))
+    workspace.startBatch('copy')
+    const panel = workspace.dialog.value
+    panel.directory = '/' + target.path
+    await workspace.submitTransfer()
+    assert.deepEqual(calls('checkTransfer'), panel.entries.map(item => ['copy', item.path, destination(item)]))
+    const writes = phase === 'write' ? panel.entries : panel.entries.filter(item => item.path !== device.path)
+    assert.deepEqual(calls('copy'), writes.map(item => [item.path, destination(item), false, undefined]))
+    for (const item of items) {
+      assert.deepEqual(panel.outcomes.find(result => result.path === item.path), item === device
+        ? { path: item.path, state: 'failed', error }
+        : { path: item.path, state: 'succeeded', destination: destination(item) })
+    }
+  })
+}
+
 test('invalid, stale or disabled drops and changed batch selections never preflight or write', async t => {
   const workspace = await fixture(t)
   const cases = [
@@ -241,6 +335,8 @@ test('invalid, stale or disabled drops and changed batch selections never prefli
     { name: 'selected target', items: [file, target], batch: true,
       prepare: () => workspace.replaceSelection([file.path, target.path]) },
     { name: 'non-directory target', to: extra },
+    { name: 'symlink target', to: link },
+    { name: 'special file target', to: special },
     { name: 'missing source', items: [entry(`${from}/missing.txt`)] },
     { name: 'source kind changed', items: [{ ...file, kind: 'directory' }] },
     { name: 'missing target', to: entry(`${from}/missing`, 'directory') },
@@ -282,13 +378,14 @@ test('invalid, stale or disabled drops and changed batch selections never prefli
 
 test('partial failures and unknown writes retain results, stop appropriately and cannot be blindly resubmitted', async t => {
   const workspace = await fixture(t)
-  const items = [file, folder, extra]
+  const items = [link, special, file]
   for (const [status, expected] of [[403, ['succeeded', 'failed', 'succeeded']], [0, ['succeeded', 'unknown', 'skipped']]]) {
     workspace.entries.value = [...rows]
     workspace.replaceSelection(items.map(item => item.path))
     for (const method of ['checkTransfer', 'move', 'list']) api[method].mock.resetCalls()
+    const error = status === 403 ? '没有权限移动此项目。' : '网络连接中断。'
     api.move.mock.mockImplementation(async (source, path) => {
-      if (source === folder.path) throw new ApiError(status, '移动失败')
+      if (source === special.path) throw new ApiError(status, error)
       return entry(path)
     })
     await workspace.moveEntriesTo(items, target, true)
@@ -297,12 +394,12 @@ test('partial failures and unknown writes retain results, stop appropriately and
     assert.equal(panel.pending, false)
     assert.deepEqual(panel.outcomes.map(item => item.path), items.map(item => item.path))
     assert.deepEqual(panel.outcomes.map(item => item.state), expected)
-    assert.equal(panel.outcomes[0].destination, destination(file))
+    assert.equal(panel.outcomes[0].destination, destination(link))
     if (status === 0) {
       assert.match(panel.error, /不会自动重试/)
       assert.match(panel.outcomes[1].error, /未能确认服务端结果/)
     } else {
-      assert.equal(panel.outcomes[1].error, '移动失败')
+      assert.equal(panel.outcomes[1].error, error)
     }
     const writes = items.slice(0, status === 0 ? 2 : 3).map(item => [item.path, destination(item), false, undefined])
     assert.deepEqual(calls('move'), writes)

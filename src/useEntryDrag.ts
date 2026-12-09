@@ -13,10 +13,6 @@ export interface EntryDragPreview {
 interface Point { x: number; y: number }
 interface ResolvedTarget extends EntryTarget { navigation?: boolean }
 
-function isMovable(entry: Entry): boolean {
-  return entry.kind === 'file' || entry.kind === 'directory'
-}
-
 function sameEntry(left: Entry, right: Entry): boolean {
   return left.path === right.path && left.kind === right.kind
 }
@@ -27,8 +23,7 @@ export function isAncestorDirectory(path: string, ancestor: string): boolean {
 
 export function canMoveEntries(items: readonly Entry[], target: EntryTarget): boolean {
   return items.length > 0 && target.kind === 'directory' && items.every(item =>
-    isMovable(item) && target.path !== item.path
-      && !(item.kind === 'directory' && target.path.startsWith(item.path + '/')),
+    target.path !== item.path && !(item.kind === 'directory' && target.path.startsWith(item.path + '/')),
   )
 }
 
@@ -44,7 +39,7 @@ export function useEntryDrag(
   const dragging = computed(() => preview.value !== undefined)
   const currentKinds = computed(() => new Map(entries().map(entry => [entry.path, entry.kind])))
   const selectedKinds = computed(() => new Map(selected().map(entry => [entry.path, entry.kind])))
-  const movableSelection = computed(() => selected().every(item => isMovable(item) && isCurrent(item)))
+  const selectionIsCurrent = computed(() => selected().every(isCurrent))
   let gesture: {
     element: HTMLElement; doc: Document; view: Window; pointerId: number;
     origin: Point; pointer: Point; sources: Entry[]; batch: boolean; directory: string; dragging: boolean;
@@ -56,8 +51,8 @@ export function useEntryDrag(
   }
 
   function canDrag(entry: Entry): boolean {
-    if (!enabled() || !isMovable(entry) || !isCurrent(entry)) return false
-    return !batch() || (selectedKinds.value.get(entry.path) === entry.kind && movableSelection.value)
+    if (!enabled() || !isCurrent(entry)) return false
+    return !batch() || (selectedKinds.value.get(entry.path) === entry.kind && selectionIsCurrent.value)
   }
 
   function sourcesValid(
@@ -65,7 +60,7 @@ export function useEntryDrag(
     kinds: ReadonlyMap<string, Entry['kind']>,
   ): boolean {
     if (!enabled() || current.batch !== batch() || current.directory !== directory()) return false
-    if (!current.sources.every(item => isMovable(item) && kinds.get(item.path) === item.kind)) return false
+    if (!current.sources.every(item => kinds.get(item.path) === item.kind)) return false
     if (!current.batch) return true
     const items = selected()
     return items.length === current.sources.length

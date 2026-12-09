@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { ArrowRight, Copy, Download, Ellipsis, Eye, FileArchive, Info, Pencil, Trash2 } from 'lucide-vue-next'
 import type { Entry } from '../api'
-import { canCopy } from '../files'
 import type { OpenIntent } from '../files'
 import type { Operation } from '../useWorkspace'
 
@@ -22,7 +21,7 @@ const emit = defineEmits<{
         <button type="button" @click="emit('details')"><Info :size="16" />详细信息</button>
         <button type="button" @click="emit('operation', 'rename')"><Pencil :size="16" />重命名</button>
         <button type="button" @click="emit('operation', 'move')"><ArrowRight :size="16" />移动</button>
-        <button v-if="canCopy(entry)" type="button" @click="emit('operation', 'copy')"><Copy :size="16" />复制</button>
+        <button type="button" @click="emit('operation', 'copy')"><Copy :size="16" />复制</button>
         <button v-if="entry.kind === 'file'" type="button" :disabled="downloading" @click="emit('download')"><Download :size="16" />下载</button>
         <button v-else-if="entry.kind === 'directory'" type="button" :disabled="archiveDisabled" @click="emit('archive')"><FileArchive :size="16" />打包下载</button>
         <div class="menu-divider"></div><button type="button" class="menu-danger" @click="emit('remove')"><Trash2 :size="16" />删除</button>

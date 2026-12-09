@@ -37,7 +37,7 @@ impl From<Errno> for Error {
             Errno::NOTDIR => Self(StatusCode::BAD_REQUEST, "路径包含非目录项目"),
             Errno::EXIST => Self::conflict("目标已存在"),
             Errno::NOTEMPTY | Errno::BUSY => Self::conflict("目录正被使用或内容已变化"),
-            Errno::XDEV => Self::conflict("无法跨文件系统移动项目，请先复制再删除"),
+            Errno::XDEV => Self::conflict("文件系统不允许此操作跨越挂载点"),
             Errno::INVAL | Errno::NAMETOOLONG => Self::bad_path(),
             Errno::NOSPC => Self(StatusCode::INSUFFICIENT_STORAGE, "服务器存储空间不足"),
             _ => Self::internal(),

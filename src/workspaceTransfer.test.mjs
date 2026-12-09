@@ -32,10 +32,10 @@ test('transfer checks are read-only and keep results in selection order', async 
   assert.match(checks[4].error, /无法识别/)
 })
 
-test('conflict choices never offer overwrite for the source itself or mismatched types', () => {
+test('conflict choices only offer overwrite for regular file conflicts and never offer directory merge', () => {
   const policies = kind => conflictChoices[kind].options.map(({ policy }) => policy)
   assert.deepEqual(policies('file'), ['overwrite', 'rename'])
-  assert.deepEqual(policies('directory'), ['merge-overwrite', 'merge-rename'])
+  assert.deepEqual(policies('directory'), ['rename'])
   assert.deepEqual(policies('self'), ['rename'])
   assert.deepEqual(policies('other'), ['rename'])
 })
@@ -47,12 +47,14 @@ test('apply all resolves pending same-kind conflicts without changing earlier ch
     { ...items[1], state: 'conflict', conflict: 'directory' },
     { ...items[3], state: 'conflict', conflict: 'file' },
     { ...items[4], state: 'conflict', conflict: 'self' },
+    { name: '备份', path: '当前/备份', destination: '目标 目录/备份', state: 'conflict', conflict: 'directory' },
   ]
   assert.equal(applyConflictPolicy(checks, 'overwrite', true), true)
-  assert.deepEqual(checks.map(item => item.policy), ['rename', 'overwrite', undefined, 'overwrite', undefined])
+  assert.deepEqual(checks.map(item => item.policy), ['rename', 'overwrite', undefined, 'overwrite', undefined, undefined])
   assert.equal(applyConflictPolicy(checks, 'overwrite', true), false)
-  assert.equal(applyConflictPolicy(checks, 'merge-rename', true), true)
-  assert.deepEqual(checks.map(item => item.policy), ['rename', 'overwrite', 'merge-rename', 'overwrite', undefined])
+  assert.equal(applyConflictPolicy(checks, 'merge-rename', true), false)
+  assert.equal(applyConflictPolicy(checks, 'rename', true), true)
+  assert.deepEqual(checks.map(item => item.policy), ['rename', 'overwrite', 'rename', 'overwrite', undefined, 'rename'])
 })
 
 test('without apply all, the choice resolves only the current conflict', () => {

@@ -1,6 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { MIB, TEXT_LIMIT, canCopy, canEdit, canEditAsText, canPreview, navigationPath, previewPage, routeEntry, validateName, validatePath } from './files.ts'
+import { createServer } from 'vite'
+import { h } from 'vue'
+import { renderToString } from 'vue/server-renderer'
+import { MIB, TEXT_LIMIT, canEdit, canEditAsText, canPreview, navigationPath, previewPage, routeEntry, validateName, validatePath } from './files.ts'
 import { api, ApiError } from './api.ts'
 import { parseMib } from './preferences.ts'
 
@@ -40,8 +43,22 @@ test('unsupported, special and oversized text entries stay in details even for e
     assert.equal(canPreview(entry), false)
     assert.equal(canEdit(entry), false)
   }
-  assert.equal(canCopy(file({ kind: 'symlink' })), false)
-  assert.equal(canCopy(file({ kind: 'other' })), false)
+})
+
+test('rendered entry menus offer copy and move for every kind without widening other actions', async t => {
+  const server = await createServer({ server: { middlewareMode: true, watch: null, ws: false }, optimizeDeps: { noDiscovery: true } })
+  t.after(() => server.close())
+  const { default: EntryActions } = await server.ssrLoadModule('/src/components/EntryActions.vue')
+  for (const kind of ['file', 'directory', 'symlink', 'other']) {
+    const entry = file({ kind })
+    const menu = await renderToString(h(EntryActions, {
+      entry, expanded: true, previewable: canPreview(entry), editable: canEdit(entry), downloading: false, archiveDisabled: false,
+    }))
+    const hasButton = label => menu.includes(`>${label}</button>`)
+    for (const label of ['复制', '移动']) assert.ok(hasButton(label), `${kind}: ${label}`)
+    for (const label of ['下载', '预览', '编辑文本']) assert.equal(hasButton(label), kind === 'file', `${kind}: ${label}`)
+    assert.equal(hasButton('打包下载'), kind === 'directory', kind)
+  }
 })
 
 test('directories browse normally; supported large media opens a confirmation in preview', () => {
@@ -75,7 +92,7 @@ test('threshold is inclusive and hard limits take precedence for default and exp
 test('only explicit text-edit intent opens an unknown regular file in the editor', () => {
   const unknown = file({ mime: null, preview: null, editable: false })
   assert.equal(canEditAsText(unknown), true)
-  assert.equal(canEditAsText({ ...unknown, kind: 'symlink' }), false)
+  for (const kind of ['symlink', 'other']) assert.equal(canEditAsText({ ...unknown, kind }), false)
   assert.equal(canEditAsText({ ...unknown, size: TEXT_LIMIT + 1 }), false)
   assert.equal(canEditAsText({ ...unknown, mime: 'text/plain' }), false)
   assert.equal(canEditAsText(unknown, unknown.size - 1), false)

@@ -234,13 +234,7 @@ async fn copy(
 
 impl Transfer {
     fn apply(self, files: &crate::files::Files, mode: TransferMode) -> Result<Entry> {
-        match (mode, self.conflict) {
-            (_, Some(policy)) => {
-                files.transfer_with_policy(mode, &self.source, &self.destination, policy)
-            }
-            (TransferMode::Move, None) => files.move_entry(&self.source, &self.destination),
-            (TransferMode::Copy, None) => files.copy(&self.source, &self.destination),
-        }
+        files.transfer(mode, &self.source, &self.destination, self.conflict)
     }
 }
 

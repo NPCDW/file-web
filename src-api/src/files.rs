@@ -1,3 +1,9 @@
+mod copy;
+mod move_source;
+#[cfg(test)]
+mod transfer_tests;
+
+use move_source::MoveSource;
 use std::collections::BTreeSet;
 use std::ffi::{CStr, CString};
 use std::fs::File;
@@ -136,12 +142,10 @@ pub(crate) enum TransferMode {
 }
 
 #[derive(Clone, Copy, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum ConflictPolicy {
     Overwrite,
     Rename,
-    MergeOverwrite,
-    MergeRename,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -345,73 +349,50 @@ impl Files {
         entry_at(&parent, &name, path)
     }
 
-    pub fn move_entry(&self, source: &str, destination: &str) -> Result<Entry> {
-        check_destination(source, destination)?;
-        let (from, old_name) = self.parent(source)?;
-        let (to, new_name) = self.parent(destination)?;
-        fs::renameat_with(&from, &old_name, &to, &new_name, RenameFlags::NOREPLACE)?;
-        entry_at(&to, &new_name, destination)
-    }
-
-    pub fn copy(&self, source: &str, destination: &str) -> Result<Entry> {
-        check_destination(source, destination)?;
-        let (from, old_name) = self.parent(source)?;
-        let (to, new_name) = self.parent(destination)?;
-        ensure_vacant(&to, &new_name)?;
-        let src_stat = fs::statat(&from, &old_name, AtFlags::SYMLINK_NOFOLLOW)?;
-        let is_dir = match Kind::from(&src_stat) {
-            Kind::Directory => true,
-            Kind::File => false,
-            _ => return Err(copy_unsupported()),
-        };
-        let temp = Temp::new(to, is_dir)?;
-        if is_dir {
-            let source_dir = fs::openat(&from, &old_name, dir_flags(), Mode::empty())?;
-            let dest_dir = temp.mkdir()?;
-            copy_dir(&source_dir, &dest_dir, 0)?;
-        } else {
-            io::copy(
-                &mut regular_file(&from, &old_name)?.0,
-                &mut temp.open_new()?,
-            )?;
-        }
-        temp.commit(&new_name, destination)
-    }
-
     pub fn check_transfer(
         &self,
         mode: TransferMode,
         source: &str,
         destination: &str,
     ) -> Result<TransferCheck> {
-        let paths = self.transfer_paths(mode, source, destination, false)?;
+        let paths = self.transfer_paths(mode, source, destination)?;
         Ok(TransferCheck {
             conflict: paths.conflict(),
         })
     }
 
-    pub fn transfer_with_policy(
+    pub fn transfer(
         &self,
         mode: TransferMode,
         source: &str,
         destination: &str,
-        policy: ConflictPolicy,
+        policy: Option<ConflictPolicy>,
     ) -> Result<Entry> {
-        use ConflictPolicy::{MergeOverwrite, MergeRename, Overwrite, Rename};
-        let merging = matches!(policy, MergeOverwrite | MergeRename);
-        // The check endpoint is advisory. Resolve and classify again under the write lock.
-        let paths = self.transfer_paths(mode, source, destination, merging)?;
+        use ConflictPolicy::{Overwrite, Rename};
+        if policy.is_none() {
+            check_destination(source, destination)?;
+        }
+        // Preflight is advisory; classify the entries again under the write lock.
+        let paths = self.transfer_paths(mode, source, destination)?;
+        let item = paths.source();
+        let Some(policy) = policy else {
+            if paths.target.is_some()
+                || !Publication::new(mode, item, &paths.to)?.publish(&paths.new_name, None)?
+            {
+                return Err(Errno::EXIST.into());
+            }
+            return entry_at(&paths.to, &paths.new_name, destination);
+        };
         let conflict = paths
             .conflict()
             .ok_or_else(|| Error::conflict("目标已不存在，请重新检查冲突后重试"))?;
-        let item = paths.source();
         let target = paths.target.as_ref().ok_or_else(Error::internal)?;
         match (policy, conflict) {
             (Rename, _) => {
                 let prefix_len = destination.len() - paths.new_name.as_bytes().len();
                 let limit = MAX_PATH - prefix_len;
                 let publication = Publication::new(mode, item, &paths.to)?;
-                let name = publication.publish_renamed(&paths.new_name, limit, |_| false)?;
+                let name = publication.publish_renamed(&paths.new_name, limit)?;
                 let path = format!(
                     "{}{}",
                     &destination[..prefix_len],
@@ -423,26 +404,12 @@ impl Files {
                 Publication::new(mode, item, &paths.to)?.publish(&paths.new_name, Some(target))?;
                 entry_at(&paths.to, &paths.new_name, destination)
             }
-            (MergeOverwrite | MergeRename, TransferConflict::Directory) => {
-                if paths.into_ancestor {
-                    return Err(Error::conflict("不能将目录合并到其上级目录"));
-                }
-                let options = MergeOptions {
-                    mode,
-                    rename_files: matches!(policy, MergeRename),
-                };
-                let target = TransferItem {
-                    parent: &paths.to,
-                    name: &paths.new_name,
-                    stat: target,
-                };
-                options.merge(item, target, destination)
-            }
-            (_, TransferConflict::SameEntry | TransferConflict::Other) => {
+            (Overwrite, TransferConflict::SameEntry | TransferConflict::Other) => {
                 Err(Error::conflict("此冲突只允许重命名"))
             }
-            (Overwrite, _) => Err(Error::conflict("只能覆盖同名的普通文件")),
-            (MergeOverwrite | MergeRename, _) => Err(Error::conflict("只能合并同名的目录")),
+            (Overwrite, TransferConflict::Directory) => {
+                Err(Error::conflict("只能覆盖同名的普通文件"))
+            }
         }
     }
 
@@ -451,20 +418,15 @@ impl Files {
         mode: TransferMode,
         source: &str,
         destination: &str,
-        merging: bool,
     ) -> Result<TransferPaths> {
         validate_path(destination, false)?;
-        let mut source_ancestors = Vec::new();
-        let (from, old_name) = self.parent_with(source, |dir| {
-            if merging {
-                source_ancestors.push(fs::fstat(dir)?);
-            }
-            Ok(())
-        })?;
+        let (from, old_name) = self.parent(source)?;
         let source_stat = fs::statat(&from, &old_name, AtFlags::SYMLINK_NOFOLLOW)?;
         let kind = Kind::from(&source_stat);
-        if mode == TransferMode::Copy && !matches!(kind, Kind::File | Kind::Directory) {
-            return Err(copy_unsupported());
+        if mode == TransferMode::Copy
+            && FileType::from_raw_mode(source_stat.st_mode) == FileType::Unknown
+        {
+            return Err(unsupported_node());
         }
         if kind == Kind::Directory && is_descendant(source, destination) {
             return Err(into_descendant());
@@ -476,13 +438,6 @@ impl Files {
             Ok(())
         })?;
         let target = stat_optional(&to, &new_name)?;
-        let into_ancestor = kind == Kind::Directory
-            && target.as_ref().is_some_and(|target| {
-                is_descendant(destination, source)
-                    || source_ancestors
-                        .iter()
-                        .any(|ancestor| same_inode(ancestor, target))
-            });
         Ok(TransferPaths {
             from,
             old_name,
@@ -490,13 +445,12 @@ impl Files {
             to,
             new_name,
             target,
-            into_ancestor,
         })
     }
 
     pub fn delete(&self, path: &str) -> Result<()> {
         let (parent, name) = self.parent(path)?;
-        remove_at(&parent, &name, MAX_DEPTH)
+        remove_at(&parent, &name, MAX_DEPTH, false)
     }
 
     pub fn start_upload(&self, path: &str) -> Result<(Temp, File)> {
@@ -525,7 +479,6 @@ struct TransferPaths {
     to: OwnedFd,
     new_name: CString,
     target: Option<Stat>,
-    into_ancestor: bool,
 }
 
 impl TransferPaths {
@@ -565,16 +518,13 @@ impl TransferItem<'_> {
     }
 
     fn verify_stat(self, current: &Stat) -> Result<()> {
-        if !same_inode(self.stat, current) || Kind::from(self.stat) != Kind::from(current) {
+        if !same_inode(self.stat, current)
+            || FileType::from_raw_mode(self.stat.st_mode)
+                != FileType::from_raw_mode(current.st_mode)
+        {
             return Err(transfer_changed());
         }
         Ok(())
-    }
-
-    fn open_directory(self) -> Result<OwnedFd> {
-        let dir = fs::openat(self.parent, self.name, dir_flags(), Mode::empty())?;
-        self.verify_stat(&fs::fstat(&dir)?)?;
-        Ok(dir)
     }
 }
 
@@ -583,23 +533,13 @@ struct Publication<'a> {
     source: TransferItem<'a>,
     target: &'a OwnedFd,
     temp: Option<Temp>,
+    move_source: Option<MoveSource>,
 }
 
 impl<'a> Publication<'a> {
     fn new(mode: TransferMode, source: TransferItem<'a>, target: &'a OwnedFd) -> Result<Self> {
         let temp = if mode == TransferMode::Copy {
-            let kind = Kind::from(source.stat);
-            let temp = Temp::new(rustix::io::dup(target)?, kind == Kind::Directory)?;
-            match kind {
-                Kind::Directory => copy_dir(&source.open_directory()?, &temp.mkdir()?, 0)?,
-                Kind::File => {
-                    let (file, stat) = regular_file(source.parent, source.name)?;
-                    source.verify_stat(&stat)?;
-                    io::copy(&mut &file, &mut temp.open_new()?)?;
-                }
-                _ => return Err(copy_unsupported()),
-            }
-            Some(temp)
+            Some(Temp::copy_from(source, rustix::io::dup(target)?, None)?)
         } else {
             None
         };
@@ -607,54 +547,76 @@ impl<'a> Publication<'a> {
             source,
             target,
             temp,
+            move_source: None,
         })
     }
 
-    // Returns false only for an occupied NOREPLACE destination, so random-name retries
-    // cannot swallow errors such as a cross-filesystem move.
-    fn publish(&self, name: &CStr, overwrite: Option<&Stat>) -> Result<bool> {
-        self.source.verify()?;
-        let flags = if let Some(stat) = overwrite {
-            TransferItem {
-                parent: self.target,
-                name,
-                stat,
+    // EXDEV alone triggers the copy fallback; only an occupied NOREPLACE name is retried.
+    fn publish(&mut self, name: &CStr, overwrite: Option<&Stat>) -> Result<bool> {
+        loop {
+            if let Some(tree) = &self.move_source {
+                tree.verify(self.source)?;
+            } else {
+                self.source.verify()?;
             }
-            .verify()?;
-            RenameFlags::empty()
-        } else {
-            RenameFlags::NOREPLACE
-        };
-        let result = match &self.temp {
-            Some(temp) => temp.rename(name, flags),
-            None => fs::renameat_with(
-                self.source.parent,
-                self.source.name,
-                self.target,
-                name,
-                flags,
-            ),
-        };
-        match result {
-            Ok(()) => Ok(true),
-            Err(Errno::EXIST) if overwrite.is_none() => Ok(false),
-            Err(err) => Err(err.into()),
+            let flags = if let Some(stat) = overwrite {
+                let current = stat_optional(self.target, name)?.ok_or_else(transfer_changed)?;
+                if Kind::from(&current) != Kind::File
+                    || file_version(stat) != file_version(&current)
+                {
+                    return Err(transfer_changed());
+                }
+                RenameFlags::empty()
+            } else {
+                RenameFlags::NOREPLACE
+            };
+            let result = match &self.temp {
+                Some(temp) => temp.rename(name, flags),
+                None => fs::renameat_with(
+                    self.source.parent,
+                    self.source.name,
+                    self.target,
+                    name,
+                    flags,
+                ),
+            };
+            match result {
+                Ok(()) => {
+                    if let Some(tree) = &self.move_source {
+                        tree.remove(self.source).map_err(|_| {
+                            Error::conflict(
+                                "目标副本已生成，但源项目未完全移除；请检查两端，不要重复移动",
+                            )
+                        })?;
+                    }
+                    return Ok(true);
+                }
+                Err(Errno::EXIST) if overwrite.is_none() => return Ok(false),
+                Err(Errno::XDEV) if self.temp.is_none() => {
+                    if overwrite.is_none() && stat_optional(self.target, name)?.is_some() {
+                        return Ok(false);
+                    }
+                    let tree = MoveSource::capture(self.source)?;
+                    self.temp = Some(Temp::copy_from(
+                        self.source,
+                        rustix::io::dup(self.target)?,
+                        Some(&tree),
+                    )?);
+                    self.move_source = Some(tree);
+                }
+                Err(err) => return Err(err.into()),
+            }
         }
     }
 
-    fn publish_renamed(
-        &self,
-        name: &CStr,
-        limit: usize,
-        reserved: impl Fn(&CStr) -> bool,
-    ) -> Result<CString> {
+    fn publish_renamed(mut self, name: &CStr, limit: usize) -> Result<CString> {
         let fs_limit = fs::fstatvfs(self.target)?.f_namemax as usize;
         let limit = limit.min(MAX_NAME).min(fs_limit);
         for _ in 0..16 {
             let id = random_id()?;
             let suffix = format!(" ({})", &id[..12]);
             let candidate = renamed_name(name, Kind::from(self.source.stat), limit, &suffix)?;
-            if !reserved(&candidate) && self.publish(&candidate, None)? {
+            if self.publish(&candidate, None)? {
                 return Ok(candidate);
             }
         }
@@ -687,217 +649,6 @@ fn renamed_name(name: &CStr, kind: Kind, limit: usize, suffix: &str) -> Result<C
     renamed.extend_from_slice(suffix.as_bytes());
     renamed.extend_from_slice(extension);
     CString::new(renamed).map_err(|_| Error::internal())
-}
-
-struct MergeOptions {
-    mode: TransferMode,
-    rename_files: bool,
-}
-
-struct MergeChild {
-    name: CString,
-    source: Stat,
-    target: MergeTarget,
-}
-
-enum MergeTarget {
-    Vacant,
-    File(Stat),
-    Directory(Stat, Vec<MergeChild>),
-}
-
-impl MergeOptions {
-    fn merge(
-        &self,
-        source: TransferItem<'_>,
-        target: TransferItem<'_>,
-        destination: &str,
-    ) -> Result<Entry> {
-        let from = source.open_directory()?;
-        let to = target.open_directory()?;
-        // Validate even non-overlapping source subtrees before changing any entries.
-        let plan = self.plan(&from, Some(&to), 0)?;
-        self.apply_plan(source, target, destination, &plan)
-    }
-
-    fn apply_plan(
-        &self,
-        source: TransferItem<'_>,
-        target: TransferItem<'_>,
-        destination: &str,
-        plan: &[MergeChild],
-    ) -> Result<Entry> {
-        let mut changed = false;
-        let result = (|| {
-            self.apply(source, target, plan, &mut changed)?;
-            let stat = stat_optional(target.parent, target.name)?.ok_or_else(transfer_changed)?;
-            target.verify_stat(&stat)?;
-            Ok(Entry::new(destination, &stat))
-        })();
-        result.map_err(|error: Error| {
-            if changed {
-                Error(
-                    error.0,
-                    "合并未完成，部分项目已处理；请检查源目录和目标目录后重试",
-                )
-            } else {
-                error
-            }
-        })
-    }
-
-    fn plan(&self, from: &OwnedFd, to: Option<&OwnedFd>, depth: usize) -> Result<Vec<MergeChild>> {
-        if depth >= MAX_DEPTH {
-            return Err(Error::bad_path());
-        }
-        let mut plan = Vec::new();
-        for item in Dir::read_from(from)? {
-            let item = item?;
-            let name = item.file_name();
-            if is_dot(name) {
-                continue;
-            }
-            if name.to_bytes().starts_with(TEMP_PREFIX.as_bytes()) {
-                // Copy skips internal upload staging just like a normal directory copy.
-                if self.mode == TransferMode::Copy {
-                    continue;
-                }
-                return Err(Error::conflict("源目录包含临时项目，请稍后再合并"));
-            }
-            let source = fs::statat(from, name, AtFlags::SYMLINK_NOFOLLOW)?;
-            let source_item = TransferItem {
-                parent: from,
-                name,
-                stat: &source,
-            };
-            let occupied = match to {
-                Some(dir) => stat_optional(dir, name)?.map(|stat| (dir, stat)),
-                None => None,
-            };
-            let target = match (Kind::from(&source), occupied) {
-                (Kind::File, None) => MergeTarget::Vacant,
-                (Kind::Directory, None) => {
-                    self.plan(&source_item.open_directory()?, None, depth + 1)?;
-                    MergeTarget::Vacant
-                }
-                (Kind::File, Some((_, target))) if Kind::from(&target) == Kind::File => {
-                    if !self.rename_files && same_inode(&source, &target) {
-                        return Err(Error::conflict(
-                            "合并时不能覆盖同一文件的硬链接，请改用合并并重命名",
-                        ));
-                    }
-                    MergeTarget::File(target)
-                }
-                (Kind::Directory, Some((dir, target)))
-                    if Kind::from(&target) == Kind::Directory =>
-                {
-                    if same_inode(&source, &target) {
-                        return Err(Error::conflict("不能将目录合并到自身"));
-                    }
-                    let target_item = TransferItem {
-                        parent: dir,
-                        name,
-                        stat: &target,
-                    };
-                    let children = self.plan(
-                        &source_item.open_directory()?,
-                        Some(&target_item.open_directory()?),
-                        depth + 1,
-                    )?;
-                    MergeTarget::Directory(target, children)
-                }
-                (_, Some(_)) => {
-                    return Err(Error::conflict(
-                        "合并中存在类型不同的同名项目、符号链接或特殊文件；未覆盖这些项目",
-                    ));
-                }
-                (_, None) => {
-                    return Err(Error::unsupported("合并的源目录不能包含符号链接或特殊文件"));
-                }
-            };
-            if to.is_some() {
-                plan.push(MergeChild {
-                    name: name.to_owned(),
-                    source,
-                    target,
-                });
-            }
-        }
-        Ok(plan)
-    }
-
-    fn apply(
-        &self,
-        source: TransferItem<'_>,
-        target: TransferItem<'_>,
-        plan: &[MergeChild],
-        changed: &mut bool,
-    ) -> Result<()> {
-        let from = source.open_directory()?;
-        let to = target.open_directory()?;
-        let reserved: BTreeSet<&CStr> = if self.rename_files {
-            plan.iter().map(|child| child.name.as_c_str()).collect()
-        } else {
-            BTreeSet::new()
-        };
-        // Install vacant siblings first, including on case-insensitive filesystems.
-        // Also reserve source names, so a randomly named file cannot take a sibling's path.
-        for child in plan
-            .iter()
-            .filter(|child| !matches!(child.target, MergeTarget::File(_)))
-            .chain(
-                plan.iter()
-                    .filter(|child| matches!(child.target, MergeTarget::File(_))),
-            )
-        {
-            let name = &child.name;
-            let item = TransferItem {
-                parent: &from,
-                name,
-                stat: &child.source,
-            };
-            match &child.target {
-                MergeTarget::Vacant => {
-                    if !Publication::new(self.mode, item, &to)?.publish(name, None)? {
-                        return Err(transfer_changed());
-                    }
-                }
-                MergeTarget::File(stat) if self.rename_files => {
-                    TransferItem {
-                        parent: &to,
-                        name,
-                        stat,
-                    }
-                    .verify()?;
-                    Publication::new(self.mode, item, &to)?.publish_renamed(
-                        name,
-                        MAX_NAME,
-                        |candidate| reserved.contains(candidate),
-                    )?;
-                }
-                MergeTarget::File(stat) => {
-                    Publication::new(self.mode, item, &to)?.publish(name, Some(stat))?;
-                }
-                MergeTarget::Directory(stat, children) => {
-                    let target_item = TransferItem {
-                        parent: &to,
-                        name,
-                        stat,
-                    };
-                    self.apply(item, target_item, children, changed)?;
-                    continue;
-                }
-            }
-            *changed = true;
-        }
-        if self.mode == TransferMode::Move {
-            source.verify()?;
-            // Do not delete any new or unplanned entries; rmdir must see an empty directory.
-            fs::unlinkat(source.parent, source.name, AtFlags::REMOVEDIR)?;
-            *changed = true;
-        }
-        Ok(())
-    }
 }
 
 pub(crate) struct Temp {
@@ -952,8 +703,8 @@ impl Drop for Temp {
     fn drop(&mut self) {
         if self.active.get() {
             if self.directory {
-                // copy_dir can create a child at MAX_DEPTH before a failed traversal.
-                let _ = remove_at(&self.parent, &self.name, MAX_DEPTH + 1);
+                // Copy may create a child at MAX_DEPTH before a failed traversal.
+                let _ = remove_at(&self.parent, &self.name, MAX_DEPTH + 1, true);
             } else {
                 let _ = fs::unlinkat(&self.parent, &self.name, AtFlags::empty());
             }
@@ -1141,47 +892,31 @@ fn ensure_vacant(parent: &OwnedFd, name: &CStr) -> Result<()> {
     }
 }
 
-fn copy_dir(source: &OwnedFd, target: &OwnedFd, depth: usize) -> Result<()> {
-    if depth >= MAX_DEPTH {
-        return Err(Error::bad_path());
-    }
-    for item in Dir::read_from(source)? {
-        let item = item?;
-        let name = item.file_name();
-        if is_dot(name) || name.to_bytes().starts_with(TEMP_PREFIX.as_bytes()) {
-            continue;
-        }
-        let stat = fs::statat(source, name, AtFlags::SYMLINK_NOFOLLOW)?;
-        match Kind::from(&stat) {
-            Kind::Directory => {
-                let child = fs::openat(source, name, dir_flags(), Mode::empty())?;
-                fs::mkdirat(target, name, Mode::from_bits_truncate(0o755))?;
-                let dest = fs::openat(target, name, dir_flags(), Mode::empty())?;
-                copy_dir(&child, &dest, depth + 1)?;
-            }
-            Kind::File => {
-                io::copy(
-                    &mut regular_file(source, name)?.0,
-                    &mut create_file(target, name, 0o644)?,
-                )?;
-            }
-            _ => return Err(copy_unsupported()),
-        }
-    }
-    Ok(())
+// chmod through a pinned, non-symlink inode without opening a FIFO or device for I/O.
+fn set_pinned_mode(fd: &OwnedFd, mode: Mode) -> Result<()> {
+    Ok(fs::chmodat(
+        fs::CWD,
+        format!("/proc/self/fd/{}", fd.as_raw_fd()),
+        mode,
+        AtFlags::empty(),
+    )?)
 }
 
-fn remove_at(parent: &OwnedFd, name: &CStr, remaining: usize) -> Result<()> {
+fn remove_at(parent: &OwnedFd, name: &CStr, remaining: usize, staged: bool) -> Result<()> {
     if remaining == 0 {
         return Err(Error::bad_path());
     }
-    let stat = fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    let (pinned, stat) = pin_entry(parent, name)?;
     if Kind::from(&stat) == Kind::Directory {
-        let dir = fs::openat(parent, name, dir_flags(), Mode::empty())?;
+        if staged && stat.st_mode & 0o700 != 0o700 {
+            // A staged move may already have restored a read-only directory's permissions.
+            set_pinned_mode(&pinned, Mode::RWXU)?;
+        }
+        let dir = fs::openat(&pinned, c".", dir_flags(), Mode::empty())?;
         for item in Dir::read_from(&dir)? {
             let item = item?;
             if !is_dot(item.file_name()) {
-                remove_at(&dir, item.file_name(), remaining - 1)?;
+                remove_at(&dir, item.file_name(), remaining - 1, staged)?;
             }
         }
         fs::unlinkat(parent, name, AtFlags::REMOVEDIR)?;
@@ -1199,8 +934,8 @@ fn changed() -> Error {
     Error::conflict("文件已被修改，请重新打开后再保存")
 }
 
-fn copy_unsupported() -> Error {
-    Error::unsupported("不能复制符号链接或特殊文件，也不能复制包含它们的目录")
+fn unsupported_node() -> Error {
+    Error::unsupported("无法复制未知的文件系统节点类型")
 }
 
 fn text_too_large() -> Error {
@@ -1302,53 +1037,4 @@ fn content_type(name: &str) -> Option<(Preview, &'static str)> {
         | "properties" | "tex" | "service" => (Text, "text/plain; charset=utf-8"),
         _ => return None,
     })
-}
-
-#[cfg(test)]
-mod transfer_tests {
-    use super::*;
-
-    #[test]
-    fn merge_reports_partial_progress_and_keeps_unplanned_source_entries() {
-        let root = tempfile::tempdir().unwrap();
-        let from = root.path().join("from");
-        let to = root.path().join("to");
-        std::fs::create_dir(&from).unwrap();
-        std::fs::create_dir(&to).unwrap();
-        std::fs::write(from.join("planned"), b"planned").unwrap();
-
-        let files = Files::new(root.path()).unwrap();
-        let paths = files
-            .transfer_paths(TransferMode::Move, "from", "to", true)
-            .unwrap();
-        let source = paths.source();
-        let target = TransferItem {
-            parent: &paths.to,
-            name: &paths.new_name,
-            stat: paths.target.as_ref().unwrap(),
-        };
-        let options = MergeOptions {
-            mode: TransferMode::Move,
-            rename_files: false,
-        };
-        let plan = options
-            .plan(
-                &source.open_directory().unwrap(),
-                Some(&target.open_directory().unwrap()),
-                0,
-            )
-            .unwrap();
-        // Model a filesystem writer outside the API adding an entry after planning.
-        std::fs::write(from.join("late"), b"do not remove").unwrap();
-        let error = options
-            .apply_plan(source, target, "to", &plan)
-            .err()
-            .unwrap();
-        assert_eq!(error.0, StatusCode::CONFLICT);
-        assert!(error.1.contains("部分项目已处理"));
-        assert_eq!(std::fs::read(from.join("late")).unwrap(), b"do not remove");
-        assert!(!from.join("planned").exists());
-        assert_eq!(std::fs::read(to.join("planned")).unwrap(), b"planned");
-        assert!(!to.join("late").exists());
-    }
 }

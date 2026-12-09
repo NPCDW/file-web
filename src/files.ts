@@ -38,7 +38,6 @@ export const canPreview = (file: Entry, maxBytes: OpenLimits['maxBytes'] = null)
 export const canEdit = (file: Entry, maxBytes: OpenLimits['maxBytes'] = null) => file.kind === 'file' && file.editable && file.size <= textLimit(maxBytes)
 export const canEditAsText = (file: Entry, maxBytes: OpenLimits['maxBytes'] = null) => file.kind === 'file'
   && file.mime === null && file.preview === null && !file.editable && file.size <= textLimit(maxBytes)
-export const canCopy = (file: Entry) => file.kind === 'file' || file.kind === 'directory'
 
 export type OpenIntent = 'open' | 'preview' | 'edit' | 'edit-as-text'
 type OpenRoute = { kind: 'directory' | 'details' } | { kind: 'preview' | 'editor'; gated: boolean }

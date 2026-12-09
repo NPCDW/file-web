@@ -14,11 +14,11 @@ export const conflictChoices: Record<TransferConflict, { message: string; option
     options: [{ policy: 'overwrite', label: '覆盖文件' }, { policy: 'rename', label: '加随机后缀' }],
   },
   directory: {
-    message: '目标目录已有同名文件夹。合并会保留目标独有的内容，并按所选方式处理各层的同名文件。',
-    options: [{ policy: 'merge-overwrite', label: '合并并覆盖同名文件' }, { policy: 'merge-rename', label: '合并并为同名文件加随机后缀' }],
+    message: '目标目录已有同名文件夹，不能覆盖。可以加随机后缀，保留原有文件夹。',
+    options: [{ policy: 'rename', label: '加随机后缀' }],
   },
   self: {
-    message: '源与目标是同一项，不能覆盖或合并自身。可以加随机后缀，在同一目录完成操作。',
+    message: '源与目标是同一项，不能覆盖自身。可以加随机后缀，在同一目录完成操作。',
     options: [{ policy: 'rename', label: '加随机后缀' }],
   },
   other: {

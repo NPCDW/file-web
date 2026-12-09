@@ -608,7 +608,7 @@ watch(() => {
           </template>
           <template v-else-if="transferConflict && !dialog.pending">
             <button type="button" class="button button-white" @click="closeDialog()">取消</button>
-            <button v-for="option in conflictChoices[transferConflict.conflict].options" :key="option.policy" type="button" class="button" :class="option.policy.endsWith('overwrite') ? 'button-danger' : 'button-primary'" @click="resolveTransferConflict(option.policy)">{{ option.label }}</button>
+            <button v-for="option in conflictChoices[transferConflict.conflict].options" :key="option.policy" type="button" class="button" :class="option.policy === 'overwrite' ? 'button-danger' : 'button-primary'" @click="resolveTransferConflict(option.policy)">{{ option.label }}</button>
           </template>
           <template v-else>
             <button type="button" class="button button-white" :disabled="dialog.pending" @click="closeDialog()">取消</button>
