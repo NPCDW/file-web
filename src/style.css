@@ -1,3 +1,9 @@
+@font-face {
+  font-family: 'Seti';
+  src: url('./assets/seti/seti.woff') format('woff');
+  font-display: block;
+}
+
 :root {
   font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', 'WenQuanYi Micro Hei', sans-serif;
   font-synthesis: none;
@@ -205,7 +211,10 @@ code, pre { font-family: ui-monospace, SFMono-Regular, Consolas, 'Liberation Mon
 .entry-name { display: flex; align-items: center; gap: 10px; max-width: 100%; padding: 3px 4px 3px 0; border: 0; border-radius: 7px; background: transparent; text-align: left; font-size: 14px; font-weight: 650; color: var(--ink); }
 .entry-name:hover { color: var(--accent-strong); }
 .entry-name > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.file-icon { height: 35px; width: 35px; display: grid; place-items: center; border-radius: 9px; flex: none; }
+.file-icon { --file-icon-size: 19px; height: 35px; width: 35px; display: grid; place-items: center; border-radius: 9px; flex: none; }
+.file-icon svg { width: var(--file-icon-size); height: var(--file-icon-size); }
+.seti-icon { font: calc(var(--file-icon-size) * 1.5)/1 'Seti', sans-serif; color: var(--seti-light); background: var(--surface-soft); }
+[data-theme='dark'] .seti-icon { color: var(--seti-dark); }
 .tone-folder { color: #9b5b06; background: #fff1da; }
 .tone-document { color: #5344ce; background: #eeecff; }
 .tone-image { color: #087a69; background: #e0f7f1; }
@@ -261,7 +270,7 @@ body:has(.dialog[open]) { overflow: hidden; }
 [data-theme='dark'] .dialog::backdrop { background: rgb(5 6 13 / 68%); }
 .dialog-wide { width: min(910px, calc(100% - 26px)); }
 .dialog-header { display: flex; align-items: center; gap: 10px; padding: 16px 19px; border-bottom: 1px solid var(--line); }
-.dialog-header .file-icon { width: 39px; height: 39px; }
+.dialog-header .file-icon { --file-icon-size: 21px; width: 39px; height: 39px; }
 .dialog-heading { min-width: 0; }
 .dialog-heading h2 { font-size: 19px; line-height: 1.3; }
 .dialog-heading p { margin-top: 3px; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
@@ -339,8 +348,7 @@ body:has(.dialog[open]) { overflow: hidden; }
 .file-table tbody .entry-selected:hover { background: var(--accent-soft-hover); }
 body:has(.entry-dragging), .entry-dragging, .entry-dragging * { cursor: grabbing !important; }
 .entry-drag-preview { position: fixed; z-index: 25; left: 0; top: 0; pointer-events: none; display: inline-flex; align-items: center; gap: 8px; max-width: min(260px, calc(100vw - 24px)); padding: 6px 10px 6px 7px; border: 1px solid var(--strong-line); border-radius: 10px; background: var(--surface); box-shadow: var(--overlay-shadow); font-size: 13px; font-weight: 650; }
-.entry-drag-preview .file-icon { width: 28px; height: 28px; border-radius: 7px; }
-.entry-drag-preview .file-icon svg { width: 15px; height: 15px; }
+.entry-drag-preview .file-icon { --file-icon-size: 15px; width: 28px; height: 28px; border-radius: 7px; }
 .entry-drag-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .list-sort { display: flex; align-items: center; gap: 7px; padding: 0 19px 10px; color: var(--muted); font-size: 12px; }
 .list-sort-table { display: none; }
@@ -360,8 +368,7 @@ body:has(.entry-dragging), .entry-dragging, .entry-dragging * { cursor: grabbing
 .entry-tiles-grid .entry-tile { display: grid; align-items: end; padding: 8px; }
 .entry-tiles-grid .entry-name { width: 100%; display: grid; justify-items: center; gap: 7px; padding: 5px 0; text-align: center; }
 .entry-tiles-grid .entry-name > span:last-child { max-width: 100%; }
-.entry-tiles-grid .file-icon { width: 52px; height: 52px; border-radius: 13px; }
-.entry-tiles-grid .file-icon svg { width: 25px; height: 25px; }
+.entry-tiles-grid .file-icon { --file-icon-size: 25px; width: 52px; height: 52px; border-radius: 13px; }
 
 @media (max-width: 1060px) {
   .list-sort-table { display: flex; }
@@ -401,8 +408,7 @@ body:has(.entry-dragging), .entry-dragging, .entry-dragging * { cursor: grabbing
   .file-table .cell-action { padding-right: 6px; }
   .file-table td.cell-size, .file-table th.cell-size { padding-inline: 4px; }
   .entry-name { gap: 6px; }
-  .entry-name .file-icon { width: 29px; height: 29px; }
-  .entry-name .file-icon svg { width: 16px; }
+  .entry-name .file-icon { --file-icon-size: 16px; width: 29px; height: 29px; }
   .row-actions .icon-button { width: 33px; }
   .list-footer { padding-inline: 10px; }
   .dialog-header, .dialog-body, .dialog-footer { padding-inline: 12px; }
