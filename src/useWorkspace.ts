@@ -316,19 +316,25 @@ export function useWorkspace() {
   async function loadContent(panel: Preview | Editor) {
     const limits = settings.value?.preferences
     if (!limits) return
-    const intent = panel.kind === 'preview' ? 'preview' : panel.asText ? 'edit-as-text' : 'edit'
+    const asText = panel.kind === 'editor' && panel.asText
+    const intent = panel.kind === 'preview' ? 'preview' : asText ? 'open' : 'edit'
     panel.gated = false
     panel.error = ''
     if (routeEntry(panel.entry, intent, limits).kind === 'details') {
+      if (asText) return openDetails(panel.entry)
       panel.error = '此文件超出当前的在线预览或编辑上限，可以下载后打开。'
       return
     }
     if (panel.kind === 'preview' && panel.entry.preview !== 'text') return
+    const revision = sessionRevision
+    const isCurrent = () => revision === sessionRevision && dialog.value === panel
     panel.loading = true
     try {
-      const result = await api.text(panel.entry.path, panel.kind === 'editor' && panel.asText)
+      const result = await api.text(panel.entry.path, asText)
+      if (!isCurrent()) return
       const limit = textLimit((settings.value?.preferences ?? limits).maxBytes)
       if (new Blob([result.text]).size > limit) {
+        if (asText) return openDetails(panel.entry)
         throw new Error(`此文件超出 ${formatSize(limit)} 的文本上限，可以下载后打开。`)
       }
       panel.text = result.text
@@ -337,6 +343,8 @@ export function useWorkspace() {
         panel.version = result.version
       }
     } catch (reason) {
+      if (!isCurrent()) return
+      if (asText && reason instanceof ApiError && [413, 415, 422].includes(reason.status)) return openDetails(panel.entry)
       panel.error = messageOf(reason)
     } finally {
       panel.loading = false
@@ -365,10 +373,10 @@ export function useWorkspace() {
     const route = routeEntry(entry, intent, limits)
     if (route.kind === 'directory') void load(entry.path)
     else if (route.kind === 'details') void openDetails(entry)
-    else if (route.kind === 'preview' || route.kind === 'editor') {
+    else {
       const base = { entry, gated: route.gated, text: '', loading: false, error: '' }
       const panel = route.kind === 'preview' ? reactive<Preview>({ ...base, kind: 'preview', page: 0 })
-        : reactive<Editor>({ ...base, kind: 'editor', asText: intent === 'edit-as-text', savedText: '', version: null, saving: false, discard: false })
+        : reactive<Editor>({ ...base, kind: 'editor', asText: route.kind === 'try-text', savedText: '', version: null, saving: false, discard: false })
       dialog.value = panel
       if (!panel.gated) void loadContent(panel)
     }

@@ -7,7 +7,7 @@ import {
 } from 'lucide-vue-next'
 import { pathUrl } from './api'
 import type { Entry } from './api'
-import { canEdit, canEditAsText, canPreview, formatDate, formatSize, parentPath, previewPage, textLimit, typeLabel } from './files'
+import { canEdit, canPreview, formatDate, formatSize, parentPath, previewPage, textLimit, typeLabel } from './files'
 import type { OpenIntent } from './files'
 import { layoutLabels } from './preferences'
 import { useEntryDrag } from './useEntryDrag'
@@ -70,14 +70,14 @@ const {
 )
 const archiveDisabled = computed(() => loading.value || archiveTask.value?.state === 'preparing')
 const dialogFullscreen = ref(false)
-const fullscreenable = computed(() => dialog.value?.kind === 'preview' || dialog.value?.kind === 'editor')
+const openingUnknown = computed(() => dialog.value?.kind === 'editor' && dialog.value.asText && dialog.value.version === null)
+const fullscreenable = computed(() => dialog.value?.kind === 'preview' || (dialog.value?.kind === 'editor' && !openingUnknown.value))
 const preferences = computed(() => settings.value?.preferences)
 const layouts = [
   { key: 'list', icon: List }, { key: 'compact', icon: ListTree }, { key: 'grid', icon: LayoutGrid },
 ] as const
 const isPreviewable = (entry: Entry) => canPreview(entry, preferences.value?.maxBytes)
 const isEditable = (entry: Entry) => canEdit(entry, preferences.value?.maxBytes)
-const isEditableAsText = (entry: Entry) => canEditAsText(entry, preferences.value?.maxBytes)
 const menu = ref<{ kind: 'create' | 'upload' } | { kind: 'entry'; path: string } | null>(null)
 let menuTrigger: HTMLElement | null = null
 const directoryName = computed(() => crumbs.value.at(-1)?.name ?? '我的文件')
@@ -88,7 +88,7 @@ const dialogTitle = computed(() => {
   const item = dialog.value
   if (item?.kind === 'details') return '详细信息'
   if (item?.kind === 'preview') return '文件预览'
-  if (item?.kind === 'editor') return item.asText ? '作为文本文件编辑' : '编辑文本'
+  if (item?.kind === 'editor') return openingUnknown.value ? '打开文件' : '编辑文本'
   if (item?.kind === 'delete') return item.entry.kind === 'directory' ? '删除文件夹？' : '删除此项目？'
   if (item?.kind === 'batch') return batchLabels.delete
   if (item?.kind === 'transfer') return item.batch ? batchLabels[item.mode] : operationLabel[item.mode]
@@ -472,8 +472,7 @@ watch(() => {
         <p v-else-if="dialog.error" class="notice notice-error" role="alert">{{ dialog.error }}</p>
         <template v-else>
           <p v-if="dialog.entry.kind === 'file' && dialog.entry.size > detailLimit(dialog.entry)" class="notice notice-info"><Info :size="18" />此文件超过在线预览或编辑上限（{{ formatSize(detailLimit(dialog.entry)) }}），可以下载后打开。</p>
-          <p v-else-if="isEditableAsText(dialog.entry)" class="notice notice-info"><Info :size="18" />此文件没有受支持的格式。如果它是 UTF-8 文本，可以尝试作为文本文件编辑。</p>
-          <p v-else-if="dialog.entry.kind === 'file' && !isPreviewable(dialog.entry) && !isEditable(dialog.entry)" class="notice notice-info"><Info :size="18" />此文件不支持在线预览或编辑，可以下载后打开。</p>
+          <p v-else-if="dialog.entry.kind === 'file' && !isPreviewable(dialog.entry) && !isEditable(dialog.entry)" class="notice notice-info"><Info :size="18" />此文件没有可用的预览，可以下载后打开。</p>
           <dl class="detail-grid">
             <div class="detail-path"><dt>路径</dt><dd><code>{{ dialog.entry.path || '/' }}</code></dd></div>
             <div><dt>类型</dt><dd>{{ typeLabel(dialog.entry) }}</dd></div>
@@ -501,7 +500,7 @@ watch(() => {
       </template>
       <template v-else-if="dialog.kind === 'editor'">
         <p v-if="dialog.error" class="notice notice-error" role="alert">{{ dialog.error }}</p>
-        <p v-if="dialog.loading" class="dialog-loading" role="status"><LoaderCircle :size="20" class="spin" />正在读取文本…</p>
+        <p v-if="dialog.loading" class="dialog-loading" role="status"><LoaderCircle :size="20" class="spin" />{{ openingUnknown ? '正在检查文件是否为文本…' : '正在读取文本…' }}</p>
         <template v-else-if="dialog.version !== null || !dialog.error || dialog.text !== ''">
           <CodeEditor :key="dialog.entry.path" v-model="dialog.text" :path="dialog.entry.path" :dark="dark" :as-text="dialog.asText" :readonly="dialog.saving || dialog.discard || dialog.version === null" @error="dialog.error = 'Monaco 编辑器无法启动，请刷新页面后重试。'" />
           <p v-if="dialog.discard" class="notice notice-warning" role="alert"><AlertCircle :size="18" />你有未保存的更改。放弃后，这些更改将丢失。</p>
@@ -577,7 +576,7 @@ watch(() => {
         <template v-if="(dialog.kind === 'preview' || dialog.kind === 'editor') && dialog.gated">
           <button type="button" class="button button-white" @click="closeDialog()">关闭</button>
           <button type="button" class="button button-white" :disabled="downloading" @click="download(dialog.entry)"><Download :size="16" />下载</button>
-          <button type="button" class="button button-primary" @click="confirmOpen"><Eye v-if="dialog.kind === 'preview'" :size="17" /><Pencil v-else :size="16" />{{ dialog.kind === 'preview' ? '继续预览' : '继续编辑' }}</button>
+          <button type="button" class="button button-primary" @click="confirmOpen"><Eye v-if="dialog.kind === 'preview' || openingUnknown" :size="17" /><Pencil v-else :size="16" />{{ openingUnknown ? '继续打开' : dialog.kind === 'preview' ? '继续预览' : '继续编辑' }}</button>
         </template>
         <template v-else-if="dialog.kind === 'details' || dialog.kind === 'preview'">
           <button type="button" class="button button-white" @click="closeDialog()">关闭</button>
@@ -585,7 +584,6 @@ watch(() => {
             <button v-if="dialog.entry.kind === 'file'" type="button" class="button button-white" :disabled="downloading" @click="download(dialog.entry)"><Download :size="16" />下载</button>
             <button v-if="dialog.kind === 'details' && isPreviewable(dialog.entry)" type="button" class="button button-primary" @click="openEntry(dialog.entry, 'preview')"><Eye :size="17" />预览</button>
             <button v-if="isEditable(dialog.entry)" type="button" class="button" :class="dialog.kind === 'preview' || !isPreviewable(dialog.entry) ? 'button-primary' : 'button-soft'" @click="openEntry(dialog.entry, 'edit')"><Pencil :size="16" />编辑文本</button>
-            <button v-if="dialog.kind === 'details' && isEditableAsText(dialog.entry)" type="button" class="button button-primary" @click="openEntry(dialog.entry, 'edit-as-text')"><Pencil :size="16" />作为文本文件编辑</button>
           </template>
         </template>
         <template v-else-if="dialog.kind === 'editor'">
@@ -595,7 +593,7 @@ watch(() => {
           <template v-else>
             <span v-if="!dialog.loading && dialog.version !== null" class="editor-status" role="status"><i :class="{ 'unsaved-dot': dirty }"></i>{{ dirty ? '未保存' : '无未保存的更改' }}</span>
             <button type="button" class="button button-white" :disabled="dialog.saving" @click="closeDialog()">关闭</button>
-            <button type="button" class="button button-primary" :disabled="!dirty || dialog.saving || dialog.version === null" title="Ctrl / ⌘ + S" @click="saveEditor"><LoaderCircle v-if="dialog.saving" :size="16" class="spin" /><Save v-else :size="16" />{{ dialog.saving ? '正在保存…' : '保存更改' }}</button>
+            <button v-if="!openingUnknown" type="button" class="button button-primary" :disabled="!dirty || dialog.saving || dialog.version === null" title="Ctrl / ⌘ + S" @click="saveEditor"><LoaderCircle v-if="dialog.saving" :size="16" class="spin" /><Save v-else :size="16" />{{ dialog.saving ? '正在保存…' : '保存更改' }}</button>
           </template>
         </template>
         <template v-else-if="dialog.kind === 'operation'">

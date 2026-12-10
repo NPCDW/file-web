@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { registerHooks } from 'node:module'
 import { test } from 'node:test'
+import { setImmediate as nextTurn } from 'node:timers/promises'
 import { createRenderer, nextTick } from 'vue'
 import { api, ApiError } from './api.ts'
 
@@ -96,6 +97,121 @@ async function fixture(t, { directory = from, listing = rows } = {}) {
   api.list.mock.resetCalls()
   return workspace
 }
+
+const textResult = { text: 'line one\r\nline two\n', version: 'version-from-read' }
+const unknown = { ...entry(`${from}/notes.custom`), size: textResult.text.length }
+const extensionless = { ...entry(`${from}/notes`), size: 9 }
+const unknownDirectory = { listing: [unknown, extensionless] }
+
+async function pendingUnknownRead(workspace) {
+  const read = Promise.withResolvers()
+  api.text.mock.mockImplementation(() => read.promise)
+  workspace.openEntry(unknown)
+  await settle(() => api.text.mock.callCount() > 0)
+  assert.deepEqual(calls('text'), [[unknown.path, true]])
+  assert.deepEqual(calls('info'), [])
+  return read
+}
+
+test('listing unknown files does not scan them; opening one reads it once and saves with that version', async t => {
+  const workspace = await fixture(t, unknownDirectory)
+  assert.deepEqual(calls('text'), [])
+  assert.deepEqual(calls('info'), [])
+  const read = await pendingUnknownRead(workspace)
+  read.resolve(textResult)
+  await settle(() => workspace.dialog.value?.kind === 'editor' && workspace.dialog.value.text === textResult.text)
+
+  const edited = textResult.text + 'edited'
+  workspace.dialog.value.text = edited
+  api.save.mock.mockImplementation(async () => ({ ...unknown, version: 'new-version' }))
+  await workspace.saveEditor()
+  assert.deepEqual(calls('save'), [[unknown.path, edited, textResult.version, true]])
+  assert.deepEqual(calls('text'), [[unknown.path, true]])
+  assert.deepEqual(calls('info'), [])
+})
+
+for (const status of [422, 415, 413]) {
+  test(`unknown-file validation error ${status} opens details only after the read fails`, async t => {
+    const workspace = await fixture(t, unknownDirectory)
+    const metadata = Promise.withResolvers()
+    api.info.mock.mockImplementation(() => metadata.promise)
+    const read = await pendingUnknownRead(workspace)
+    read.reject(new ApiError(status, '无法作为文本打开。'))
+    await settle(() => api.info.mock.callCount() > 0)
+    assert.equal(workspace.dialog.value?.kind, 'details')
+    metadata.resolve(unknown)
+    assert.deepEqual(calls('info'), [[unknown.path]])
+    assert.deepEqual(calls('text'), [[unknown.path, true]])
+  })
+}
+
+for (const status of [0, 403, 500]) {
+  test(`unknown-file read error ${status} is reported without falling back to details`, async t => {
+    const workspace = await fixture(t, unknownDirectory)
+    const read = await pendingUnknownRead(workspace)
+    read.reject(new ApiError(status, '读取请求失败。'))
+    await settle(() => workspace.dialog.value?.error || workspace.toast.value?.error)
+    assert.notEqual(workspace.dialog.value?.kind, 'details')
+    assert.deepEqual(calls('info'), [])
+    assert.deepEqual(calls('text'), [[unknown.path, true]])
+  })
+}
+
+for (const size of [1024, 1025]) {
+  test(`an unknown ${size}-byte file waits for confirmation at the 1024-byte threshold`, async t => {
+    const large = { ...unknown, size }
+    const workspace = await fixture(t, { listing: [large] })
+    api.text.mock.mockImplementation(async () => textResult)
+    workspace.openEntry(large)
+    await settle(() => Boolean(workspace.dialog.value))
+    assert.deepEqual(calls('text'), [])
+    assert.deepEqual(calls('info'), [])
+    workspace.confirmOpen()
+    await settle(() => workspace.dialog.value?.kind === 'editor' && workspace.dialog.value.text === textResult.text)
+    assert.deepEqual(calls('text'), [[large.path, true]])
+    assert.deepEqual(calls('info'), [])
+  })
+}
+
+test('a late successful read cannot reopen a closed editor', async t => {
+  const workspace = await fixture(t, unknownDirectory)
+  const read = await pendingUnknownRead(workspace)
+  workspace.closeDialog()
+  read.resolve(textResult)
+  await nextTurn()
+  assert.equal(workspace.dialog.value, null)
+  assert.deepEqual(calls('info'), [])
+})
+
+test('explicit details read only metadata and are not replaced by a stale validation failure', async t => {
+  const workspace = await fixture(t, unknownDirectory)
+  const read = await pendingUnknownRead(workspace)
+  workspace.closeDialog()
+  api.info.mock.mockImplementation(async () => extensionless)
+  await workspace.openDetails(extensionless)
+  read.reject(new ApiError(422, '不是文本。'))
+  await nextTurn()
+  assert.equal(workspace.dialog.value?.kind, 'details')
+  assert.equal(workspace.dialog.value.entry.path, extensionless.path)
+  assert.deepEqual(calls('info'), [[extensionless.path]])
+  assert.deepEqual(calls('text'), [[unknown.path, true]])
+})
+
+test('an expired session stays closed when an older unknown-file read fails validation', async t => {
+  const requestText = api.text // Use the real 401 notification, not just a rejected mock.
+  const workspace = await fixture(t, unknownDirectory)
+  const older = await pendingUnknownRead(workspace)
+  workspace.closeDialog()
+  t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 401 }))
+  api.text.mock.mockImplementation(requestText)
+  workspace.openEntry(extensionless)
+  await settle(() => workspace.session.value === 'login')
+  older.reject(new ApiError(422, '不是文本。'))
+  await nextTurn()
+  assert.equal(workspace.dialog.value, null)
+  assert.deepEqual(calls('info'), [])
+  assert.deepEqual(calls('text'), [[unknown.path, true], [extensionless.path, true]])
+})
 
 test('dropped single, full batch and one-item batch moves keep selection until execution and refresh automatically', async t => {
   const workspace = await fixture(t)

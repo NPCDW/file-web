@@ -12,7 +12,6 @@ const emit = defineEmits<{
 
 <template>
   <div class="row-actions">
-    <button v-if="editable" type="button" class="icon-button row-edit" title="编辑文本" :aria-label="`编辑文本：${entry.name}`" @click="emit('open', 'edit')"><Pencil :size="16" /></button>
     <div class="menu-anchor" @click.stop>
       <button type="button" class="icon-button" title="更多操作" :aria-label="`更多操作：${entry.name}`" :aria-expanded="expanded" @click="emit('toggle', $event)"><Ellipsis :size="20" /></button>
       <div v-if="expanded" class="action-menu row-menu" role="group" :aria-label="`${entry.name} 的操作`">

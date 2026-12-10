@@ -191,7 +191,7 @@ code, pre { font-family: ui-monospace, SFMono-Regular, Consolas, 'Liberation Mon
 .search-box input::placeholder, .token-input input::placeholder, .operation-form input::placeholder { color: var(--muted); opacity: 1; }
 .reload-button { width: 37px; height: 37px; border-color: var(--strong-line); }
 .file-table { width: 100%; table-layout: fixed; border-collapse: collapse; text-align: left; }
-.col-type { width: 14%; }.col-size { width: 13%; }.col-date { width: 20%; }.col-action { width: 106px; }
+.col-type { width: 14%; }.col-size { width: 13%; }.col-date { width: 20%; }.col-action { width: 64px; }
 .file-table th { height: 39px; padding: 0 7px; border-block: 1px solid var(--line); background: var(--surface-soft); color: var(--muted); font-size: 12px; font-weight: 650; }
 .file-table td { height: 60px; padding: 0 7px; border-bottom: 1px solid var(--line); color: var(--muted); font-size: 13px; }
 .file-table .cell-name { padding-left: 19px; }
@@ -221,8 +221,7 @@ code, pre { font-family: ui-monospace, SFMono-Regular, Consolas, 'Liberation Mon
 [data-theme='dark'] .tone-link { color: #a8cee8; background: #263746; }
 [data-theme='dark'] .tone-other { color: var(--muted); background: var(--surface-hover); }
 .mobile-file-meta { display: none; }
-.row-actions { display: flex; justify-content: flex-end; align-items: center; gap: 2px; }
-.row-edit { color: var(--accent); }
+.row-actions { display: flex; justify-content: flex-end; align-items: center; }
 .list-footer { display: flex; align-items: center; justify-content: space-between; gap: 9px; min-height: 39px; padding: 7px 20px; color: var(--muted); background: var(--surface-soft); border-radius: 0 0 17px 17px; font-size: 12px; }
 .list-state { display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 315px; padding: 27px 16px; gap: 8px; border-block: 1px solid var(--line); text-align: center; }
 .state-icon { display: grid; place-items: center; width: 66px; height: 66px; margin-bottom: 5px; border: 1px solid var(--line); border-radius: 19px; color: var(--accent); background: linear-gradient(145deg, var(--surface-hover), var(--accent-soft)); }
@@ -397,7 +396,7 @@ body:has(.entry-dragging), .entry-dragging, .entry-dragging * { cursor: grabbing
   .search-box input { font-size: 12px; }
   .col-date, .file-table .cell-date { display: none; }
   .col-size { width: 69px; }
-  .col-action { width: 78px; }
+  .col-action { width: 48px; }
   .file-table .cell-name { padding-left: 10px; }
   .file-table .cell-action { padding-right: 6px; }
   .file-table td.cell-size, .file-table th.cell-size { padding-inline: 4px; }

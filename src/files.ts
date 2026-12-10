@@ -36,18 +36,18 @@ export const textLimit = (maxBytes: OpenLimits['maxBytes']) => Math.min(TEXT_LIM
 export const canPreview = (file: Entry, maxBytes: OpenLimits['maxBytes'] = null) => file.kind === 'file' && file.preview !== null
   && file.size <= (file.preview === 'text' ? textLimit(maxBytes) : maxBytes ?? Infinity)
 export const canEdit = (file: Entry, maxBytes: OpenLimits['maxBytes'] = null) => file.kind === 'file' && file.editable && file.size <= textLimit(maxBytes)
-export const canEditAsText = (file: Entry, maxBytes: OpenLimits['maxBytes'] = null) => file.kind === 'file'
+const canTryText = (file: Entry, maxBytes: OpenLimits['maxBytes']) => file.kind === 'file'
   && file.mime === null && file.preview === null && !file.editable && file.size <= textLimit(maxBytes)
 
-export type OpenIntent = 'open' | 'preview' | 'edit' | 'edit-as-text'
-type OpenRoute = { kind: 'directory' | 'details' } | { kind: 'preview' | 'editor'; gated: boolean }
+export type OpenIntent = 'open' | 'preview' | 'edit'
+type OpenRoute = { kind: 'directory' } | { kind: 'details' } | { kind: 'preview' | 'editor' | 'try-text'; gated: boolean }
 
 export function routeEntry(entry: Entry, intent: OpenIntent = 'open', limits = defaultOpenLimits): OpenRoute {
   if (entry.kind === 'directory' && intent === 'open') return { kind: 'directory' }
   const gated = entry.size >= limits.autoBytes
-  if (((intent === 'open' || intent === 'edit') && canEdit(entry, limits.maxBytes))
-    || (intent === 'edit-as-text' && canEditAsText(entry, limits.maxBytes))) return { kind: 'editor', gated }
+  if ((intent === 'open' || intent === 'edit') && canEdit(entry, limits.maxBytes)) return { kind: 'editor', gated }
   if ((intent === 'open' || intent === 'preview') && canPreview(entry, limits.maxBytes)) return { kind: 'preview', gated }
+  if (intent === 'open' && canTryText(entry, limits.maxBytes)) return { kind: 'try-text', gated }
   return { kind: 'details' }
 }
 

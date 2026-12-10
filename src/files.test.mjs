@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { createServer } from 'vite'
 import { h } from 'vue'
 import { renderToString } from 'vue/server-renderer'
-import { MIB, TEXT_LIMIT, canEdit, canEditAsText, canPreview, navigationPath, previewPage, routeEntry, validateName, validatePath } from './files.ts'
+import { MIB, TEXT_LIMIT, canEdit, canPreview, navigationPath, previewPage, routeEntry, validateName, validatePath } from './files.ts'
 import { api, ApiError } from './api.ts'
 import { parseMib } from './preferences.ts'
 
@@ -45,18 +45,24 @@ test('unsupported, special and oversized text entries stay in details even for e
   }
 })
 
-test('rendered entry menus offer copy and move for every kind without widening other actions', async t => {
+test('directory rows only show More and keep editing in the menu for editable files', async t => {
   const server = await createServer({ server: { middlewareMode: true, watch: null, ws: false }, optimizeDeps: { noDiscovery: true } })
   t.after(() => server.close())
   const { default: EntryActions } = await server.ssrLoadModule('/src/components/EntryActions.vue')
-  for (const kind of ['file', 'directory', 'symlink', 'other']) {
-    const entry = file({ kind })
-    const menu = await renderToString(h(EntryActions, {
-      entry, expanded: true, previewable: canPreview(entry), editable: canEdit(entry), downloading: false, archiveDisabled: false,
-    }))
+  const entries = [file(), file({ preview: 'image', mime: 'image/png', editable: false }),
+    ...['directory', 'symlink', 'other'].map(kind => file({ kind }))]
+  for (const entry of entries) {
+    const { kind } = entry
+    const props = { entry, previewable: canPreview(entry), editable: canEdit(entry), downloading: false, archiveDisabled: false }
+    const row = await renderToString(h(EntryActions, { ...props, expanded: false }))
+    assert.equal(row.match(/<button\b/g)?.length, 1)
+    assert.ok(row.includes(`aria-label="更多操作：${entry.name}"`))
+
+    const menu = await renderToString(h(EntryActions, { ...props, expanded: true }))
     const hasButton = label => menu.includes(`>${label}</button>`)
-    for (const label of ['复制', '移动']) assert.ok(hasButton(label), `${kind}: ${label}`)
-    for (const label of ['下载', '预览', '编辑文本']) assert.equal(hasButton(label), kind === 'file', `${kind}: ${label}`)
+    assert.equal(hasButton('编辑文本'), canEdit(entry))
+    for (const label of ['复制', '移动', '重命名', '详细信息']) assert.ok(hasButton(label), `${kind}: ${label}`)
+    for (const label of ['下载', '预览']) assert.equal(hasButton(label), kind === 'file', `${kind}: ${label}`)
     assert.equal(hasButton('打包下载'), kind === 'directory', kind)
   }
 })
@@ -89,18 +95,17 @@ test('threshold is inclusive and hard limits take precedence for default and exp
   assert.equal(canEdit(file({ size: TEXT_LIMIT + 1 }), 64 * MIB), false)
 })
 
-test('only explicit text-edit intent opens an unknown regular file in the editor', () => {
-  const unknown = file({ mime: null, preview: null, editable: false })
-  assert.equal(canEditAsText(unknown), true)
-  for (const kind of ['symlink', 'other']) assert.equal(canEditAsText({ ...unknown, kind }), false)
-  assert.equal(canEditAsText({ ...unknown, size: TEXT_LIMIT + 1 }), false)
-  assert.equal(canEditAsText({ ...unknown, mime: 'text/plain' }), false)
-  assert.equal(canEditAsText(unknown, unknown.size - 1), false)
-  assert.deepEqual(routeEntry(unknown), { kind: 'details' })
-  assert.deepEqual(routeEntry(unknown, 'edit'), { kind: 'details' })
-  assert.deepEqual(routeEntry(unknown, 'edit-as-text'), { kind: 'editor', gated: false })
-  assert.deepEqual(routeEntry({ ...unknown, size: MIB }, 'edit-as-text'), { kind: 'editor', gated: true })
-  assert.deepEqual(routeEntry({ ...unknown, size: TEXT_LIMIT + 1 }, 'edit-as-text'), { kind: 'details' })
+test('only a default open tries unknown regular files as text, within the usual size limits', () => {
+  const unknown = file({ name: 'config.custom', path: 'config.custom', mime: null, preview: null, editable: false })
+  const details = { kind: 'details' }
+  assert.deepEqual(routeEntry(unknown), { kind: 'try-text', gated: false })
+  assert.deepEqual(routeEntry({ ...unknown, size: MIB }), { kind: 'try-text', gated: true })
+  assert.deepEqual(routeEntry({ ...unknown, size: TEXT_LIMIT }), { kind: 'try-text', gated: true })
+  assert.deepEqual(routeEntry({ ...unknown, size: TEXT_LIMIT + 1 }), details)
+  assert.deepEqual(routeEntry(unknown, 'open', { maxBytes: unknown.size - 1, autoBytes: MIB }), details)
+  for (const intent of ['edit', 'preview']) assert.deepEqual(routeEntry(unknown, intent), details)
+  for (const kind of ['symlink', 'other']) assert.deepEqual(routeEntry({ ...unknown, kind }), details)
+  assert.deepEqual(routeEntry({ ...unknown, mime: 'application/octet-stream' }), details)
 })
 
 test('settings accept fractional MiB, zero and whole byte equivalents', () => {
