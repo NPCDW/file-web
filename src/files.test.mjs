@@ -175,3 +175,29 @@ test('path checks reject separators in names and traversal or empty path segment
   assert.ok(validateName('资料/记录.txt'))
   assert.equal(validateName('记录 #1.txt'), '')
 })
+
+test('storage meter renders capacity, used, available and usage threshold states', async t => {
+  const server = await createServer({ server: { middlewareMode: true, watch: null, ws: false }, optimizeDeps: { noDiscovery: true } })
+  t.after(() => server.close())
+  const { default: StorageUsage } = await server.ssrLoadModule('/src/components/StorageUsage.vue')
+
+  const gib = 1024 * MIB
+  const normal = await renderToString(h(StorageUsage, { storage: { total: 100 * gib, used: 40 * gib, available: 55 * gib } }))
+  assert.match(normal, /40%/)
+  assert.match(normal, /storage-normal/)
+  assert.match(normal, /40 GiB/)
+  assert.match(normal, /55 GiB/)
+  assert.match(normal, /100 GiB/)
+
+  const warning = await renderToString(h(StorageUsage, { storage: { total: 100 * gib, used: 85 * gib, available: 15 * gib } }))
+  assert.match(warning, /85%/)
+  assert.match(warning, /storage-warning/)
+
+  const danger = await renderToString(h(StorageUsage, { storage: { total: 100 * gib, used: 96 * gib, available: 4 * gib } }))
+  assert.match(danger, /96%/)
+  assert.match(danger, /storage-danger/)
+
+  const zero = await renderToString(h(StorageUsage, { storage: { total: 0, used: 0, available: 0 } }))
+  assert.match(zero, /0%/)
+  assert.match(zero, /storage-normal/)
+})

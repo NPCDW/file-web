@@ -65,6 +65,7 @@ async function fixture(t, { directory = from, listing = rows } = {}) {
     session: async () => {},
     settings: async () => ({ preferences: { maxBytes: null, autoBytes: 1024, shortcuts: [], layout: 'list' } }),
     list: async path => ({ directory: entry(path, 'directory'), entries: path === directory ? [...listing] : [] }),
+    storage: async () => ({ total: 1024 * 1024 * 1024, used: 256 * 1024 * 1024, available: 768 * 1024 * 1024 }),
     checkTransfer: async () => ({ conflict: null }),
     move: async (source, path) => entry(path, listing.find(item => item.path === source)?.kind),
   }
@@ -535,4 +536,38 @@ test('partial failures and unknown writes retain results, stop appropriately and
     assert.equal(workspace.dialog.value, null)
     assert.deepEqual(calls('list'), [[from, false]])
   }
+})
+
+test('storage refreshes on load, ignores stale or failed responses and resets on logout', async t => {
+  const workspace = await fixture(t)
+  assert.deepEqual(workspace.storage.value, {
+    total: 1024 * 1024 * 1024,
+    used: 256 * 1024 * 1024,
+    available: 768 * 1024 * 1024,
+  })
+
+  const first = Promise.withResolvers()
+  const second = Promise.withResolvers()
+  let call = 0
+  api.storage.mock.mockImplementation(() => (++call === 1 ? first.promise : second.promise))
+
+  const firstLoad = workspace.load(from)
+  const secondLoad = workspace.load(from)
+  const latest = { total: 2000, used: 1200, available: 800 }
+  second.resolve(latest)
+  await secondLoad
+  await settle(() => workspace.storage.value === latest)
+  first.resolve({ total: 2000, used: 100, available: 1900 })
+  await firstLoad
+  await nextTurn()
+  assert.deepEqual(workspace.storage.value, latest)
+
+  api.storage.mock.mockImplementation(async () => { throw new ApiError(500, '磁盘信息暂不可用') })
+  await workspace.load(from)
+  await nextTurn()
+  assert.deepEqual(workspace.storage.value, latest)
+
+  api.logout.mock.mockImplementation(async () => {})
+  await workspace.disconnect()
+  assert.equal(workspace.storage.value, null)
 })

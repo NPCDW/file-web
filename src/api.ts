@@ -29,6 +29,7 @@ export interface Entry {
 
 interface Listing { directory: Entry; entries: Entry[] }
 interface TextFile { text: string; version: string }
+export interface StorageInfo { total: number; used: number; available: number }
 
 export type TransferMode = 'move' | 'copy'
 export type TransferConflict = 'file' | 'directory' | 'self' | 'other'
@@ -112,6 +113,7 @@ export const api = {
   patchSettings: (changes: SettingsPatch) => request<Settings>('/api/settings', json('PATCH', changes)),
   list: (path: string, nearest = false, signal?: AbortSignal) => request<Listing>(pathUrl('list', path) + (nearest ? '&nearest=true' : ''), { signal }),
   info: (path: string) => request<Entry>(pathUrl('info', path)),
+  storage: () => request<StorageInfo>('/api/storage'),
   text: (path: string, asText = false) => request<TextFile>(pathUrl('text', path) + (asText ? '&asText=true' : '')),
   save: (path: string, text: string, version: string, asText = false) => request<Entry & { version: string }>('/api/text', json('PUT', { path, text, version, asText })),
   create: (path: string, kind: 'file' | 'directory') => request<Entry>('/api/create', json('POST', { path, kind })),

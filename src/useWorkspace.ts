@@ -1,6 +1,6 @@
 import { computed, onMounted, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
 import { api, ApiError, archiveDownloadUrl, messageOf, pathUrl, renewAuthEpoch, setUnauthorizedHandler } from './api'
-import type { ArchiveFormat, Entry, Settings, SettingsPatch, TransferMode, TransferPolicy } from './api'
+import type { ArchiveFormat, Entry, Settings, SettingsPatch, StorageInfo, TransferMode, TransferPolicy } from './api'
 import { collator, formatSize, joinPath, navigationPath, parentPath, routeEntry, textLimit, typeLabel, validateName, validatePath } from './files'
 import type { OpenIntent } from './files'
 import { canMoveEntries, isAncestorDirectory } from './useEntryDrag'
@@ -72,6 +72,7 @@ export function useWorkspace() {
   const loginNotice = ref('')
   const path = ref('')
   const entries = shallowRef<Entry[]>([])
+  const storage = shallowRef<StorageInfo | null>(null)
   const loading = ref(false)
   const listError = ref('')
   const filter = ref('')
@@ -88,6 +89,7 @@ export function useWorkspace() {
   const toast = ref<{ text: string; error: boolean } | null>(null)
   let timer: ReturnType<typeof setTimeout> | undefined
   let listSequence = 0
+  let storageSequence = 0
   let sessionRevision = 0
 
   const active = () => session.value === 'active'
@@ -141,9 +143,11 @@ export function useWorkspace() {
     sessionRevision++
     renewAuthEpoch()
     listSequence++
+    storageSequence++
     clearArchive()
     if (timer) clearTimeout(timer)
     entries.value = []
+    storage.value = null
     settings.value = null
     settingsLoading.value = false
     settingsError.value = ''
@@ -263,6 +267,18 @@ export function useWorkspace() {
     filter.value = ''
   }
 
+  async function loadStorage() {
+    if (!active() || !settings.value) return
+    const revision = sessionRevision
+    const sequence = ++storageSequence
+    try {
+      const result = await api.storage()
+      if (revision === sessionRevision && sequence === storageSequence) storage.value = result
+    } catch {
+      // Non-fatal: keep the last known disk usage if the storage query fails.
+    }
+  }
+
   async function load(next = path.value, nearest = false, stayOnError = false) {
     if (!active() || !settings.value) return
     const sequence = ++listSequence
@@ -272,6 +288,7 @@ export function useWorkspace() {
       listError.value = ''
     }
     loading.value = true
+    void loadStorage()
     try {
       const result = await api.list(next, nearest)
       if (sequence !== listSequence) return
@@ -502,6 +519,7 @@ export function useWorkspace() {
     panel.pending = false
     selection.clearSelection()
     if (from === path.value) void load()
+    else void loadStorage()
   }
 
   async function moveEntriesTo(items: Entry[], target: EntryTarget, batch: boolean) {
@@ -585,6 +603,7 @@ export function useWorkspace() {
     }
     if (stop === 'unknown') panel.error = '请求中断，已停止后续操作，不会自动重试。'
     panel.outcomes = outcomes
+    if (outcomes.some(item => item.state === 'succeeded')) void loadStorage()
     if (panel.batch) selection.clearSelection()
     if (panel.dropped && outcomes.every(item => item.state === 'succeeded')) {
       flash(`已移动 ${outcomes.length} 项到 ${panel.directory}。`)
@@ -724,6 +743,7 @@ export function useWorkspace() {
     upload.value = null
     if (successes) flash(`已上传 ${successes} 个文件。`)
     if (folder === path.value) void load()
+    else if (successes) void loadStorage()
   }
 
   async function uploadFolder(files: readonly File[]) {
@@ -748,6 +768,7 @@ export function useWorkspace() {
       if (isCurrent()) {
         upload.value = null
         if (folder === path.value) void load()
+        else void loadStorage()
       }
     }
   }
@@ -802,6 +823,7 @@ export function useWorkspace() {
   onUnmounted(() => {
     sessionRevision++
     listSequence++
+    storageSequence++
     setUnauthorizedHandler()
     clearArchive()
     window.removeEventListener('beforeunload', preventUnload)
@@ -809,7 +831,7 @@ export function useWorkspace() {
   })
 
   return {
-    session, token, loginBusy, loginError, loginNotice, logoutBusy, path, entries, loading, listError, filter,
+    session, token, loginBusy, loginError, loginNotice, logoutBusy, path, entries, storage, loading, listError, filter,
     settings, settingsLoading, settingsError, settingsSaving, loadSettings, updateSettings, addShortcut,
     sort, crumbs, visibleEntries, directoryCount, dialog, dialogBusy, dirty, upload, uploadFailures, downloading, toast,
     ...selection, startBatch, submitBatch, moveEntriesTo, submitTransfer, transferConflicts, pendingTransferConflicts, transferConflict,

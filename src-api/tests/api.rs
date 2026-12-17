@@ -1844,3 +1844,31 @@ fn refuses_invalid_or_overlapping_settings() {
         .is_err()
     );
 }
+
+#[tokio::test]
+async fn reports_storage_capacity_for_authenticated_requests() {
+    let fixture = Fixture::new();
+
+    let unauthorized = fixture
+        .send(request("GET", "/api/storage").body(Body::empty()).unwrap())
+        .await;
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+    let bearer = fixture.call("GET", "/api/storage", None).await;
+    assert_eq!(bearer.status(), StatusCode::OK);
+    let body = json_body(bearer).await;
+    let total = body["total"].as_u64().unwrap();
+    let used = body["used"].as_u64().unwrap();
+    let available = body["available"].as_u64().unwrap();
+    assert!(total > 0);
+    assert!(used <= total);
+    assert!(available <= total);
+
+    let cookie = fixture.login_cookie().await;
+    let session = fixture
+        .session_call(&cookie, "GET", "/api/storage", None)
+        .await;
+    assert_eq!(session.status(), StatusCode::OK);
+    let session_body = json_body(session).await;
+    assert_eq!(session_body["total"].as_u64().unwrap(), total);
+}

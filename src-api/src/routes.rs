@@ -16,8 +16,8 @@ use tokio_util::io::ReaderStream;
 use crate::config::{SettingsPatch, SettingsView};
 use crate::error::{Error, Result};
 use crate::files::{
-    ConflictPolicy, Entry, Kind, Listing, MAX_TEXT, Preview, SavedText, Text, TransferCheck,
-    TransferMode,
+    ConflictPolicy, Entry, Kind, Listing, MAX_TEXT, Preview, SavedText, Storage, Text,
+    TransferCheck, TransferMode,
 };
 use crate::{App, archives, auth};
 
@@ -28,6 +28,7 @@ pub(crate) fn router() -> Router<Arc<App>> {
         .route("/settings", get(read_settings).patch(save_settings))
         .route("/list", get(list))
         .route("/info", get(info))
+        .route("/storage", get(storage))
         .route(
             "/text",
             get(read_text)
@@ -114,6 +115,10 @@ async fn list(
 async fn info(State(app): State<Arc<App>>, query: QueryInput) -> Result<Json<Entry>> {
     let path = path(query)?;
     Ok(Json(app.read(move |files| files.info(&path)).await?))
+}
+
+async fn storage(State(app): State<Arc<App>>) -> Result<Json<Storage>> {
+    Ok(Json(app.read(|files| files.storage()).await?))
 }
 
 #[derive(Deserialize)]
