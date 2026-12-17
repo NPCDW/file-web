@@ -1,0 +1,267 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::os::fd::AsRawFd;
+use std::path::Path;
+
+use rustix::fs;
+use serde::Serialize;
+
+use super::{Files, validate_path};
+use crate::error::Result;
+
+#[derive(Clone, Copy, Serialize)]
+struct StorageCapacity {
+    total: u64,
+    used: u64,
+    available: u64,
+}
+
+#[derive(Serialize)]
+struct StorageVolume {
+    path: String,
+    #[serde(flatten)]
+    capacity: StorageCapacity,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Storage {
+    #[serde(flatten)]
+    capacity: StorageCapacity,
+    volumes: Vec<StorageVolume>,
+}
+
+impl Files {
+    pub fn storage(&self) -> Result<Storage> {
+        // Resolve the pinned root's current location, including after a rename.
+        let root_path = std::fs::read_link(format!("/proc/self/fd/{}", self.root.as_raw_fd()))
+            .unwrap_or_default();
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        self.storage_for_mounts(&root_path, &mountinfo)
+    }
+
+    fn storage_for_mounts(&self, root_path: &Path, mountinfo: &str) -> Result<Storage> {
+        let capacity = storage_from_statvfs(&fs::fstatvfs(&self.root)?);
+        let mut volumes = vec![StorageVolume {
+            path: String::new(),
+            capacity,
+        }];
+        let mut devices = BTreeSet::from([fs::fstat(&self.root)?.st_dev]);
+        for (path, device) in mount_paths(root_path, mountinfo) {
+            // Mount metadata is only a hint. Reopen every component through the root fd.
+            let Ok((dir, _)) = self.resolve_directory(&path, false, |_| Ok(())) else {
+                continue;
+            };
+            let Ok(stat) = fs::fstat(&dir) else {
+                continue;
+            };
+            if stat.st_dev != device || devices.contains(&device) {
+                continue;
+            }
+            let Ok(statvfs) = fs::fstatvfs(&dir) else {
+                continue;
+            };
+            let capacity = storage_from_statvfs(&statvfs);
+            if capacity.total == 0 {
+                continue;
+            }
+            devices.insert(device);
+            volumes.push(StorageVolume { path, capacity });
+        }
+        Ok(Storage { capacity, volumes })
+    }
+}
+
+fn mount_paths(root: &Path, mountinfo: &str) -> BTreeMap<String, fs::Dev> {
+    if !root.is_absolute() {
+        return BTreeMap::new();
+    }
+    mountinfo
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let (major, minor) = fields.nth(2)?.split_once(':')?;
+            // Decode backslashes last so literal escape-like names stay literal.
+            let mount = fields
+                .nth(1)?
+                .replace("\\040", " ")
+                .replace("\\011", "\t")
+                .replace("\\012", "\n")
+                .replace("\\134", "\\");
+            let path = Path::new(&mount).strip_prefix(root).ok()?.to_str()?;
+            validate_path(path, false).ok()?;
+            Some((
+                path.to_owned(),
+                fs::makedev(major.parse().ok()?, minor.parse().ok()?),
+            ))
+        })
+        .collect()
+}
+
+fn storage_from_statvfs(stat: &fs::StatVfs) -> StorageCapacity {
+    let unit = if stat.f_frsize > 0 {
+        stat.f_frsize
+    } else {
+        stat.f_bsize
+    };
+    let bytes = |blocks: u64| {
+        u128::from(blocks)
+            .saturating_mul(u128::from(unit))
+            .min(u128::from(u64::MAX)) as u64
+    };
+    let total = bytes(stat.f_blocks);
+    let free = bytes(stat.f_bfree);
+    let available = bytes(stat.f_bavail).min(total);
+    let used = total.saturating_sub(free);
+    StorageCapacity {
+        total,
+        used,
+        available,
+    }
+}
+
+#[cfg(test)]
+mod storage_tests {
+    use super::*;
+    use std::os::unix::fs::{MetadataExt, symlink};
+
+    fn mount_line(path: &Path, device: fs::Dev) -> String {
+        let path = path
+            .to_str()
+            .unwrap()
+            .replace('\\', "\\134")
+            .replace(' ', "\\040")
+            .replace('\t', "\\011")
+            .replace('\n', "\\012");
+        format!(
+            "1 0 {}:{} / {path} rw - ext4 /dev/test rw\n",
+            fs::major(device),
+            fs::minor(device)
+        )
+    }
+
+    #[test]
+    fn mount_paths_are_relative_scoped_sorted_and_unescaped() {
+        let mountinfo = r"1 0 8:1 / /data rw - ext4 /dev/a rw
+2 1 8:2 / /data/磁盘\040B rw - ext4 /dev/b rw
+3 1 8:3 / /data/磁盘A/nested rw - ext4 /dev/c rw
+4 1 8:4 / /database/outside rw - ext4 /dev/d rw
+5 1 8:5 / /data/../outside rw - ext4 /dev/e rw
+6 1 8:6 / /data/back\134040slash rw - ext4 /dev/f rw
+7 1 invalid / /data/invalid rw - ext4 /dev/g rw
+8 1 8:8 / /data/line\012break rw - ext4 /dev/h rw
+malformed";
+        let paths = mount_paths(Path::new("/data"), mountinfo);
+        assert_eq!(
+            paths,
+            BTreeMap::from([
+                ("磁盘 B".into(), fs::makedev(8, 2)),
+                ("磁盘A/nested".into(), fs::makedev(8, 3)),
+                ("line\nbreak".into(), fs::makedev(8, 8)),
+            ])
+        );
+        assert!(mount_paths(Path::new(""), mountinfo).is_empty());
+    }
+
+    #[test]
+    fn storage_rechecks_devices_and_skips_links_files_and_missing_mounts() {
+        let root = tempfile::tempdir().unwrap();
+        let device = root.path().metadata().unwrap().dev();
+        let different_device = fs::makedev(fs::major(device) + 1, fs::minor(device));
+        std::fs::create_dir(root.path().join("same-device")).unwrap();
+        std::fs::create_dir(root.path().join("changed-device")).unwrap();
+        std::fs::write(root.path().join("file"), b"").unwrap();
+        symlink("/dev", root.path().join("link")).unwrap();
+        let dev_device = Path::new("/dev").metadata().unwrap().dev();
+        let mountinfo = [
+            mount_line(&root.path().join("same-device"), device),
+            mount_line(&root.path().join("changed-device"), different_device),
+            mount_line(&root.path().join("file"), device),
+            mount_line(&root.path().join("link"), dev_device),
+            mount_line(&root.path().join("link/shm"), dev_device),
+            mount_line(&root.path().join("missing"), different_device),
+        ]
+        .concat();
+        let files = Files::new(root.path()).unwrap();
+        let storage = files.storage_for_mounts(root.path(), &mountinfo).unwrap();
+        assert_eq!(storage.volumes.len(), 1);
+        assert_eq!(storage.volumes[0].path, "");
+        assert_eq!(storage.capacity.total, storage.volumes[0].capacity.total);
+        assert_eq!(
+            files
+                .storage_for_mounts(Path::new(""), &mountinfo)
+                .unwrap()
+                .volumes
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn storage_lists_each_filesystem_once_and_preserves_root_capacity() {
+        let Ok(disk) = tempfile::tempdir_in("/dev/shm") else {
+            eprintln!("skipping multi-filesystem storage test: no writable /dev/shm");
+            return;
+        };
+        std::fs::create_dir(disk.path().join("alias")).unwrap();
+        let device = disk.path().metadata().unwrap().dev();
+        let root_device = Path::new("/").metadata().unwrap().dev();
+        if device == root_device {
+            eprintln!("skipping multi-filesystem storage test: / and /dev/shm share a filesystem");
+            return;
+        }
+        let mountinfo =
+            mount_line(disk.path(), device) + &mount_line(&disk.path().join("alias"), device);
+        let files = Files::new(Path::new("/")).unwrap();
+        let storage = files
+            .storage_for_mounts(Path::new("/"), &mountinfo)
+            .unwrap();
+        assert_eq!(storage.volumes.len(), 2);
+        assert_eq!(storage.volumes[0].path, "");
+        assert_eq!(
+            storage.volumes[1].path,
+            disk.path().strip_prefix("/").unwrap().to_str().unwrap()
+        );
+        let expected = storage_from_statvfs(&fs::fstatvfs(&files.root).unwrap());
+        assert_eq!(storage.capacity.total, expected.total);
+        assert_eq!(storage.volumes[0].capacity.total, expected.total);
+        assert!(storage.volumes[1].capacity.total > 0);
+        assert!(storage.volumes[1].capacity.used <= storage.volumes[1].capacity.total);
+        assert!(storage.volumes[1].capacity.available <= storage.volumes[1].capacity.total);
+    }
+
+    fn statvfs(bsize: u64, frsize: u64, blocks: u64, bfree: u64, bavail: u64) -> fs::StatVfs {
+        fs::StatVfs {
+            f_bsize: bsize,
+            f_frsize: frsize,
+            f_blocks: blocks,
+            f_bfree: bfree,
+            f_bavail: bavail,
+            f_files: 0,
+            f_ffree: 0,
+            f_favail: 0,
+            f_fsid: 0,
+            f_flag: fs::StatVfsMountFlags::empty(),
+            f_namemax: 255,
+        }
+    }
+
+    #[test]
+    fn storage_uses_frsize_and_separates_reserved_blocks_from_used() {
+        let storage = storage_from_statvfs(&statvfs(8192, 4096, 1000, 300, 250));
+        assert_eq!(storage.total, 4_096_000);
+        assert_eq!(storage.used, 2_867_200);
+        assert_eq!(storage.available, 1_024_000);
+    }
+
+    #[test]
+    fn storage_falls_back_to_bsize_and_clamps_overflow() {
+        let fallback = storage_from_statvfs(&statvfs(4096, 0, 100, 120, 150));
+        assert_eq!(fallback.total, 409_600);
+        assert_eq!(fallback.used, 0);
+        assert_eq!(fallback.available, 409_600);
+
+        let clamped = storage_from_statvfs(&statvfs(4096, 4096, u64::MAX, 0, 0));
+        assert_eq!(clamped.total, u64::MAX);
+        assert_eq!(clamped.used, u64::MAX);
+        assert_eq!(clamped.available, 0);
+    }
+}

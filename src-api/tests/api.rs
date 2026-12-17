@@ -1863,6 +1863,12 @@ async fn reports_storage_capacity_for_authenticated_requests() {
     assert!(total > 0);
     assert!(used <= total);
     assert!(available <= total);
+    let volumes = body["volumes"].as_array().unwrap();
+    assert_eq!(volumes.len(), 1);
+    assert_eq!(volumes[0]["path"], "");
+    assert_eq!(volumes[0]["total"], total);
+    assert_eq!(volumes[0]["used"], used);
+    assert_eq!(volumes[0]["available"], available);
 
     let cookie = fixture.login_cookie().await;
     let session = fixture
@@ -1871,4 +1877,5 @@ async fn reports_storage_capacity_for_authenticated_requests() {
     assert_eq!(session.status(), StatusCode::OK);
     let session_body = json_body(session).await;
     assert_eq!(session_body["total"].as_u64().unwrap(), total);
+    assert_eq!(session_body["volumes"][0]["path"], "");
 }

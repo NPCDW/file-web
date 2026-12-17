@@ -23,7 +23,7 @@ import DialogFrame from './components/DialogFrame.vue'
 import DirectoryPicker from './components/DirectoryPicker.vue'
 import EntryActions from './components/EntryActions.vue'
 import FileIcon from './components/FileIcon.vue'
-import StorageUsage from './components/StorageUsage.vue'
+import StoragePanel from './components/StoragePanel.vue'
 import WorkspaceNavigation from './components/WorkspaceNavigation.vue'
 import WorkspaceSettings from './components/WorkspaceSettings.vue'
 
@@ -322,7 +322,7 @@ watch(() => {
         </template>
       </nav>
       <div class="sidebar-footer">
-        <StorageUsage v-if="storage" :storage="storage" />
+        <StoragePanel v-if="storage" :storage="storage" />
         <button type="button" class="side-link" :class="{ 'active-shortcut': showSettings }" :aria-current="showSettings ? 'page' : undefined" @click="switchPage(true)"><Settings :size="17" /><span>设置</span></button>
         <button type="button" class="side-link logout-button" :disabled="logoutBusy" @click="disconnect"><LogOut :size="17" /><span>{{ logoutBusy ? '正在退出…' : '退出登录' }}</span></button>
       </div>

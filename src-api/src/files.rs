@@ -1,5 +1,6 @@
 mod copy;
 mod move_source;
+mod storage;
 #[cfg(test)]
 mod transfer_tests;
 
@@ -10,6 +11,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::Path;
+pub(crate) use storage::Storage;
 
 use axum::http::StatusCode;
 use rustix::fd::OwnedFd;
@@ -159,14 +161,6 @@ enum TransferConflict {
 }
 
 #[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct Storage {
-    total: u64,
-    used: u64,
-    available: u64,
-}
-
-#[derive(Serialize)]
 pub(crate) struct TransferCheck {
     conflict: Option<TransferConflict>,
 }
@@ -260,10 +254,6 @@ impl Files {
         }
         let (parent, name) = self.parent(path)?;
         entry_at(&parent, &name, path)
-    }
-
-    pub fn storage(&self) -> Result<Storage> {
-        Ok(storage_from_statvfs(&fs::fstatvfs(&self.root)?))
     }
 
     pub fn open_file(&self, path: &str) -> Result<OpenFile> {
@@ -1049,68 +1039,4 @@ fn content_type(name: &str) -> Option<(Preview, &'static str)> {
         | "properties" | "tex" | "service" => (Text, "text/plain; charset=utf-8"),
         _ => return None,
     })
-}
-
-fn storage_from_statvfs(stat: &fs::StatVfs) -> Storage {
-    let unit = if stat.f_frsize > 0 {
-        stat.f_frsize
-    } else {
-        stat.f_bsize
-    };
-    let bytes = |blocks: u64| {
-        u128::from(blocks)
-            .saturating_mul(u128::from(unit))
-            .min(u128::from(u64::MAX)) as u64
-    };
-    let total = bytes(stat.f_blocks);
-    let free = bytes(stat.f_bfree);
-    let available = bytes(stat.f_bavail).min(total);
-    let used = total.saturating_sub(free);
-    Storage {
-        total,
-        used,
-        available,
-    }
-}
-
-#[cfg(test)]
-mod storage_tests {
-    use super::*;
-
-    fn statvfs(bsize: u64, frsize: u64, blocks: u64, bfree: u64, bavail: u64) -> fs::StatVfs {
-        fs::StatVfs {
-            f_bsize: bsize,
-            f_frsize: frsize,
-            f_blocks: blocks,
-            f_bfree: bfree,
-            f_bavail: bavail,
-            f_files: 0,
-            f_ffree: 0,
-            f_favail: 0,
-            f_fsid: 0,
-            f_flag: fs::StatVfsMountFlags::empty(),
-            f_namemax: 255,
-        }
-    }
-
-    #[test]
-    fn storage_uses_frsize_and_separates_reserved_blocks_from_used() {
-        let storage = storage_from_statvfs(&statvfs(8192, 4096, 1000, 300, 250));
-        assert_eq!(storage.total, 4_096_000);
-        assert_eq!(storage.used, 2_867_200);
-        assert_eq!(storage.available, 1_024_000);
-    }
-
-    #[test]
-    fn storage_falls_back_to_bsize_and_clamps_overflow() {
-        let fallback = storage_from_statvfs(&statvfs(4096, 0, 100, 120, 150));
-        assert_eq!(fallback.total, 409_600);
-        assert_eq!(fallback.used, 0);
-        assert_eq!(fallback.available, 409_600);
-
-        let clamped = storage_from_statvfs(&statvfs(4096, 4096, u64::MAX, 0, 0));
-        assert_eq!(clamped.total, u64::MAX);
-        assert_eq!(clamped.used, u64::MAX);
-        assert_eq!(clamped.available, 0);
-    }
 }

@@ -201,3 +201,48 @@ test('storage meter renders capacity, used, available and usage threshold states
   assert.match(zero, /0%/)
   assert.match(zero, /storage-normal/)
 })
+
+test('storage panel supports single-volume responses and collapses multiple named volumes by default', async t => {
+  const server = await createServer({ server: { middlewareMode: true, watch: null, ws: false }, optimizeDeps: { noDiscovery: true } })
+  t.after(() => server.close())
+  const { default: StoragePanel } = await server.ssrLoadModule('/src/components/StoragePanel.vue')
+  const capacity = { total: 100 * MIB, used: 40 * MIB, available: 55 * MIB }
+
+  for (const storage of [capacity, { ...capacity, volumes: [] }, { ...capacity, volumes: [{ ...capacity, path: '' }] }]) {
+    const single = await renderToString(h(StoragePanel, { storage }))
+    assert.match(single, /55 MiB/)
+    assert.match(single, /40%/)
+    assert.doesNotMatch(single, /aria-expanded/)
+  }
+
+  const volumes = [
+    { ...capacity, path: '' },
+    { total: 200 * MIB, used: 50 * MIB, available: 150 * MIB, path: '磁盘 A' },
+    { total: 300 * MIB, used: 80 * MIB, available: 220 * MIB, path: '磁盘<&>' },
+  ]
+  const multiple = await renderToString(h(StoragePanel, { storage: { ...capacity, volumes } }))
+  assert.match(multiple, /3 块磁盘/)
+  assert.match(multiple, /class="storage-list"[^>]*aria-hidden="true" inert/)
+  assert.doesNotMatch(multiple, /storage-popover/)
+  assert.equal((multiple.match(/class="storage-card/g) ?? []).length, volumes.length)
+  const rootStart = multiple.indexOf('class="storage-card storage-front"')
+  const rootCard = multiple.slice(rootStart, multiple.indexOf('</section>', rootStart))
+  assert.ok(rootStart >= 0)
+  assert.ok(rootCard.includes('aria-label="/ 存储空间"'))
+  assert.match(rootCard, /55 MiB/)
+  assert.match(multiple, /aria-expanded="false"/)
+  assert.match(multiple, /150 MiB/)
+  assert.match(multiple, /220 MiB/)
+  assert.match(multiple, /\/磁盘 A/)
+  assert.match(multiple, /\/磁盘&lt;&amp;&gt;/)
+  assert.doesNotMatch(multiple, /磁盘<&>/)
+
+  const shiftedRoot = { total: 250 * MIB, used: 100 * MIB, available: 140 * MIB }
+  const staleRootVolume = { ...capacity, path: '' }
+  const storageWithDistinctRoot = await renderToString(h(StoragePanel, {
+    storage: { ...shiftedRoot, volumes: [staleRootVolume, { total: 200 * MIB, used: 50 * MIB, available: 150 * MIB, path: '磁盘 A' }] },
+  }))
+  assert.equal((storageWithDistinctRoot.match(/class="storage-card/g) ?? []).length, 2)
+  assert.match(storageWithDistinctRoot, /140 MiB/)
+  assert.doesNotMatch(storageWithDistinctRoot, /55 MiB/)
+})

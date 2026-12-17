@@ -29,7 +29,9 @@ export interface Entry {
 
 interface Listing { directory: Entry; entries: Entry[] }
 interface TextFile { text: string; version: string }
-export interface StorageInfo { total: number; used: number; available: number }
+export interface StorageCapacity { total: number; used: number; available: number }
+export interface StorageVolume extends StorageCapacity { path: string }
+export interface StorageInfo extends StorageCapacity { volumes?: StorageVolume[] }
 
 export type TransferMode = 'move' | 'copy'
 export type TransferConflict = 'file' | 'directory' | 'self' | 'other'

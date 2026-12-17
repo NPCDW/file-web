@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { HardDrive } from 'lucide-vue-next'
-import type { StorageInfo } from '../api'
+import type { StorageCapacity } from '../api'
 import { formatSize } from '../files'
 
-const props = defineProps<{ storage: StorageInfo }>()
+const props = defineProps<{ storage: StorageCapacity; label?: string }>()
 
 const ratio = computed(() => props.storage.total > 0
   ? Math.min(100, Math.max(0, (props.storage.used / props.storage.total) * 100))
@@ -17,9 +17,9 @@ const total = computed(() => formatSize(props.storage.total))
 </script>
 
 <template>
-  <section class="storage-card" aria-label="存储空间">
+  <section class="storage-card" :aria-label="label ? `${label} 存储空间` : '存储空间'">
     <div class="storage-header">
-      <span class="storage-title"><HardDrive :size="14" aria-hidden="true" />存储空间</span>
+      <span class="storage-title" :title="label"><HardDrive :size="14" aria-hidden="true" /><span>{{ label ?? '存储空间' }}</span></span>
       <span class="storage-percent">{{ percent }}%</span>
     </div>
     <div
@@ -59,14 +59,21 @@ const total = computed(() => formatSize(props.storage.total))
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
   font-weight: 650;
   color: var(--ink);
+}
+.storage-title > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .storage-title svg {
   flex: none;
   color: var(--muted);
 }
 .storage-percent {
+  flex: none;
   color: var(--muted);
   font-weight: 650;
   font-variant-numeric: tabular-nums;
