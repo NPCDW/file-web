@@ -77,7 +77,8 @@ fn mount_paths(root: &Path, mountinfo: &str) -> BTreeMap<String, fs::Dev> {
     mountinfo
         .lines()
         .filter_map(|line| {
-            let mut fields = line.split_whitespace();
+            let (mount_fields, filesystem_fields) = line.split_once(" - ")?;
+            let mut fields = mount_fields.split_whitespace();
             let (major, minor) = fields.nth(2)?.split_once(':')?;
             // Decode backslashes last so literal escape-like names stay literal.
             let mount = fields
@@ -86,6 +87,12 @@ fn mount_paths(root: &Path, mountinfo: &str) -> BTreeMap<String, fs::Dev> {
                 .replace("\\011", "\t")
                 .replace("\\012", "\n")
                 .replace("\\134", "\\");
+            let mut filesystem_fields = filesystem_fields.split_whitespace();
+            filesystem_fields.next()?;
+            let source = filesystem_fields.next()?;
+            if !is_physical_block_device(source) {
+                return None;
+            }
             let path = Path::new(&mount).strip_prefix(root).ok()?.to_str()?;
             validate_path(path, false).ok()?;
             Some((
@@ -94,6 +101,21 @@ fn mount_paths(root: &Path, mountinfo: &str) -> BTreeMap<String, fs::Dev> {
             ))
         })
         .collect()
+}
+
+fn is_physical_block_device(source: &str) -> bool {
+    let Some(device) = source.strip_prefix("/dev/") else {
+        return false;
+    };
+    let device_name = device.split('/').next().unwrap_or_default();
+    if device_name == "fuse"
+        || device_name.starts_with("loop")
+        || device_name.starts_with("ram")
+        || device_name.starts_with("zram")
+    {
+        return false;
+    }
+    true
 }
 
 fn storage_from_statvfs(stat: &fs::StatVfs) -> StorageCapacity {
@@ -124,6 +146,10 @@ mod storage_tests {
     use std::os::unix::fs::{MetadataExt, symlink};
 
     fn mount_line(path: &Path, device: fs::Dev) -> String {
+        mount_line_with(path, device, "ext4", "/dev/test")
+    }
+
+    fn mount_line_with(path: &Path, device: fs::Dev, filesystem: &str, source: &str) -> String {
         let path = path
             .to_str()
             .unwrap()
@@ -132,7 +158,7 @@ mod storage_tests {
             .replace('\t', "\\011")
             .replace('\n', "\\012");
         format!(
-            "1 0 {}:{} / {path} rw - ext4 /dev/test rw\n",
+            "1 0 {}:{} / {path} rw - {filesystem} {source} rw\n",
             fs::major(device),
             fs::minor(device)
         )
@@ -159,6 +185,50 @@ malformed";
             ])
         );
         assert!(mount_paths(Path::new(""), mountinfo).is_empty());
+    }
+
+    #[test]
+    fn mount_paths_only_include_physical_block_device_mounts() {
+        let root = Path::new("/data");
+        let mountinfo = [
+            mount_line_with(&root.join("disk"), fs::makedev(8, 1), "ext4", "/dev/sda1"),
+            mount_line_with(
+                &root.join("docker"),
+                fs::makedev(0, 40),
+                "overlay",
+                "overlay",
+            ),
+            mount_line_with(
+                &root.join("temporary"),
+                fs::makedev(0, 41),
+                "tmpfs",
+                "tmpfs",
+            ),
+            mount_line_with(&root.join("loop"), fs::makedev(7, 0), "ext4", "/dev/loop0"),
+            mount_line_with(
+                &root.join("network"),
+                fs::makedev(0, 42),
+                "nfs4",
+                "server:/exports/data",
+            ),
+            mount_line_with(&root.join("raid"), fs::makedev(9, 0), "xfs", "/dev/md0"),
+            mount_line_with(
+                &root.join("fuseblk"),
+                fs::makedev(8, 17),
+                "fuseblk",
+                "/dev/sdb1",
+            ),
+        ]
+        .concat();
+
+        assert_eq!(
+            mount_paths(root, &mountinfo),
+            BTreeMap::from([
+                ("disk".into(), fs::makedev(8, 1)),
+                ("fuseblk".into(), fs::makedev(8, 17)),
+                ("raid".into(), fs::makedev(9, 0)),
+            ])
+        );
     }
 
     #[test]
