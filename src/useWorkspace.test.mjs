@@ -114,6 +114,128 @@ async function pendingUnknownRead(workspace) {
   return read
 }
 
+for (const [name, editable] of [['记录.txt', true], ['记录', false], ['记录.custom', false]]) {
+  test(`creating ${name} immediately opens an editor and saves with the fetched version`, async t => {
+    const workspace = await fixture(t)
+    const created = { ...entry(`${from}/${name}`), editable, mime: editable ? 'text/plain; charset=utf-8' : null, preview: editable ? 'text' : null }
+    api.create.mock.mockImplementation(async () => created)
+    api.text.mock.mockImplementation(async () => ({ text: '', version: 'created-version' }))
+    api.save.mock.mockImplementation(async () => ({ ...created, version: 'saved-version' }))
+
+    workspace.startOperation('new-file')
+    workspace.dialog.value.value = name
+    await workspace.submitOperation()
+    await settle(() => workspace.dialog.value?.version === 'created-version')
+    assert.deepEqual(calls('create'), [[created.path, 'file']])
+    assert.deepEqual(calls('text'), [[created.path, !editable]])
+    assert.equal(workspace.dialog.value.kind, 'editor')
+    assert.equal(workspace.dialog.value.entry.path, created.path)
+    assert.equal(workspace.dialog.value.loading, false)
+    assert.equal(workspace.dirty.value, false)
+    assert.deepEqual(calls('list'), [[from, false]])
+
+    workspace.dialog.value.text = '新文件内容'
+    await workspace.saveEditor()
+    assert.deepEqual(calls('save'), [[created.path, '新文件内容', 'created-version', !editable]])
+    assert.equal(workspace.dirty.value, false)
+  })
+}
+
+test('failed creation keeps the name dialog and does not open or read a file', async t => {
+  const workspace = await fixture(t)
+  api.create.mock.mockImplementation(async () => { throw new ApiError(409, '同名文件已存在') })
+  workspace.startOperation('new-file')
+  const panel = workspace.dialog.value
+  panel.value = '记录.txt'
+  await workspace.submitOperation()
+  assert.equal(workspace.dialog.value, panel)
+  assert.equal(panel.pending, false)
+  assert.match(panel.error, /同名文件已存在/)
+  assert.deepEqual(calls('text'), [])
+  assert.deepEqual(calls('list'), [])
+})
+
+test('creating a folder still closes the name dialog and refreshes the directory', async t => {
+  const workspace = await fixture(t)
+  api.create.mock.mockImplementation(async path => entry(path, 'directory'))
+  workspace.startOperation('new-folder')
+  workspace.dialog.value.value = '新目录'
+  await workspace.submitOperation()
+  assert.equal(workspace.dialog.value, null)
+  assert.deepEqual(calls('create'), [[`${from}/新目录`, 'directory']])
+  assert.deepEqual(calls('text'), [])
+  assert.deepEqual(calls('list'), [[from, false]])
+})
+
+test('creation finishing after logout cannot reopen the editor', async t => {
+  const workspace = await fixture(t)
+  const creation = Promise.withResolvers()
+  api.create.mock.mockImplementation(() => creation.promise)
+  api.logout.mock.mockImplementation(async () => {})
+  workspace.startOperation('new-file')
+  workspace.dialog.value.value = '记录.txt'
+  const submitting = workspace.submitOperation()
+  await workspace.disconnect()
+  creation.resolve(entry(`${from}/记录.txt`))
+  await submitting
+  assert.equal(workspace.session.value, 'login')
+  assert.equal(workspace.dialog.value, null)
+  assert.deepEqual(calls('text'), [])
+})
+
+for (const mode of ['file', 'folder']) {
+  test(`the ${mode} upload dialog waits for selection and uses the existing upload queue`, async t => {
+    const workspace = await fixture(t)
+    const files = [new File(['one'], 'one.txt'), new File(['two'], 'two.txt')]
+    if (mode === 'folder') {
+      files.forEach(file => Object.defineProperty(file, 'webkitRelativePath', { value: `相册/子目录/${file.name}` }))
+    }
+    api.create.mock.mockImplementation(async path => entry(path, 'directory'))
+    api.upload.mock.mockImplementation(async path => entry(path))
+
+    workspace.startUpload(mode)
+    const panel = workspace.dialog.value
+    assert.deepEqual(panel, { kind: 'upload', mode })
+    assert.deepEqual(calls('create'), [])
+    assert.deepEqual(calls('upload'), [])
+    await workspace.submitUpload([])
+    assert.equal(workspace.dialog.value, panel)
+
+    await workspace.submitUpload(files)
+    assert.equal(workspace.dialog.value, null)
+    assert.equal(workspace.upload.value, null)
+    assert.deepEqual(workspace.uploadFailures.value, [])
+    assert.deepEqual(calls('upload'), files.map(file => [`${from}/${mode === 'folder' ? file.webkitRelativePath : file.name}`, file]))
+    assert.deepEqual(calls('create'), mode === 'folder' ? [[`${from}/相册`, 'directory'], [`${from}/相册/子目录`, 'directory']] : [])
+    assert.deepEqual(calls('list'), [[from, false]])
+    await workspace.submitUpload(files)
+    assert.equal(api.upload.mock.callCount(), 2)
+  })
+}
+
+test('closing an upload dialog or logging out prevents a late selection from uploading', async t => {
+  const workspace = await fixture(t)
+  api.logout.mock.mockImplementation(async () => {})
+  const files = [new File(['text'], 'notes.txt')]
+  workspace.startUpload('file')
+  workspace.closeDialog()
+  await workspace.submitUpload(files)
+  assert.deepEqual(calls('upload'), [])
+
+  workspace.startOperation('new-file')
+  const panel = workspace.dialog.value
+  workspace.startUpload('folder')
+  assert.equal(workspace.dialog.value, panel)
+  workspace.closeDialog()
+
+  workspace.startUpload('folder')
+  await workspace.disconnect()
+  await workspace.submitUpload(files)
+  workspace.startUpload('file')
+  assert.equal(workspace.dialog.value, null)
+  assert.deepEqual(calls('upload'), [])
+})
+
 test('listing unknown files does not scan them; opening one reads it once and saves with that version', async t => {
   const workspace = await fixture(t, unknownDirectory)
   assert.deepEqual(calls('text'), [])

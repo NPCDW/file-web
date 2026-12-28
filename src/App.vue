@@ -24,6 +24,7 @@ import DirectoryPicker from './components/DirectoryPicker.vue'
 import EntryActions from './components/EntryActions.vue'
 import FileIcon from './components/FileIcon.vue'
 import StoragePanel from './components/StoragePanel.vue'
+import UploadPicker from './components/UploadPicker.vue'
 import WorkspaceNavigation from './components/WorkspaceNavigation.vue'
 import WorkspaceSettings from './components/WorkspaceSettings.vue'
 
@@ -37,15 +38,12 @@ const {
   startBatch, submitBatch, moveEntriesTo, submitTransfer, transferConflicts, pendingTransferConflicts, transferConflict, resolveTransferConflict, openTransferTarget,
   archiveTask, startArchive, submitArchive, archiveDownloadStarted, dismissArchive,
   connect, disconnect, load, navigate, changeSort, openEntry, openDetails, confirmOpen, mediaFailed, saveEditor, startOperation, submitOperation,
-  startDelete, confirmDelete, closeDialog, uploadFiles, uploadFolder, download,
+  startDelete, confirmDelete, closeDialog, startUpload, submitUpload, download,
 } = useWorkspace()
 
 const { layout: activeLayout, setLayout } = useLayout(() => settings.value?.preferences.layout)
 
 const showToken = ref(false)
-const input = ref<HTMLInputElement>()
-const folderInput = ref<HTMLInputElement>()
-const folderPickerSupported = computed(() => !!folderInput.value && 'webkitdirectory' in folderInput.value)
 const loginField = ref<HTMLInputElement>()
 const dialogInput = ref<HTMLInputElement>()
 const archiveFormatField = ref<HTMLSelectElement>()
@@ -94,6 +92,7 @@ const dialogTitle = computed(() => {
   if (item?.kind === 'batch') return batchLabels.delete
   if (item?.kind === 'transfer') return item.batch ? batchLabels[item.mode] : operationLabel[item.mode]
   if (item?.kind === 'archive') return '打包下载'
+  if (item?.kind === 'upload') return item.mode === 'folder' ? '上传文件夹' : '上传文件'
   return item?.kind === 'operation' ? operationLabel[item.mode] : ''
 })
 const dialogEntry = computed(() => {
@@ -105,6 +104,7 @@ const dialogSubtitle = computed(() => {
   const panel = dialog.value
   if (panel?.kind === 'batch' || (panel?.kind === 'transfer' && panel.batch)) return `${panel.entries.length} 个所选项目`
   if (panel?.kind === 'archive' && !panel.entry) return `${panel.paths.length} 个所选项目`
+  if (panel?.kind === 'upload') return `上传到 /${path.value}`
   return dialogEntry.value?.name
 })
 const archiveFormatLabels = { zip: 'ZIP', 'tar.gz': 'TAR.GZ' }
@@ -159,13 +159,6 @@ function dialogShortcut(event: KeyboardEvent) {
     event.stopPropagation()
     void saveEditor()
   }
-}
-function fileSelection(event: Event, folder = false) {
-  const field = event.target as HTMLInputElement
-  const files = Array.from(field.files ?? [])
-  field.value = ''
-  if (folder) void uploadFolder(files)
-  else void uploadFiles(files)
 }
 function setBatchMode(enabled: boolean) {
   dismissMenu()
@@ -374,13 +367,11 @@ watch(() => {
                   <button type="button" @click="runAction(() => startOperation('new-file'))"><FilePlus2 :size="17" />新建文件</button>
                 </div>
               </div>
-              <input ref="input" hidden type="file" multiple @change="fileSelection" />
-              <input ref="folderInput" hidden type="file" webkitdirectory @change="fileSelection($event, true)" />
               <div v-if="!batchMode" class="menu-anchor" @click.stop>
                 <button type="button" class="button button-white toolbar-action" :aria-expanded="menu?.kind === 'upload'" :disabled="Boolean(upload || listError)" @click="toggleMenu($event, { kind: 'upload' })"><Upload :size="17" />上传<ChevronDown :size="14" class="button-chevron" /></button>
                 <div v-if="menu?.kind === 'upload'" class="action-menu upload-menu" role="group" aria-label="上传项目">
-                  <button type="button" @click="runAction(() => input?.click())"><Upload :size="17" />上传文件</button>
-                  <button type="button" aria-describedby="folder-upload-hint" :disabled="!folderPickerSupported" @click="runAction(() => folderInput?.click())"><FolderUp :size="17" />上传文件夹</button>
+                  <button type="button" @click="runAction(() => startUpload('file'))"><Upload :size="17" />上传文件</button>
+                  <button type="button" @click="runAction(() => startUpload('folder'))"><FolderUp :size="17" />上传文件夹</button>
                 </div>
               </div>
               <label v-if="!batchMode" class="search-box"><Search :size="17" aria-hidden="true" /><input v-model="filter" type="search" placeholder="搜索当前目录" aria-label="搜索当前目录" /></label>
@@ -516,6 +507,7 @@ watch(() => {
           <p v-if="dialog.error" class="notice notice-error" role="alert">{{ dialog.error }}</p>
         </form>
       </template>
+      <UploadPicker v-else-if="dialog.kind === 'upload'" :mode="dialog.mode" @select="submitUpload" />
       <template v-else-if="dialog.kind === 'batch' || dialog.kind === 'transfer'">
         <template v-if="dialog.outcomes">
           <p class="notice notice-info" role="status">{{ batchSummary(dialog.outcomes) }}。</p>
@@ -600,6 +592,9 @@ watch(() => {
         </template>
         <template v-else-if="dialog.kind === 'operation'">
           <button type="button" class="button button-white" :disabled="dialog.pending" @click="closeDialog()">取消</button><button type="submit" form="operation-form" class="button button-primary" :disabled="dialog.pending"><LoaderCircle v-if="dialog.pending" :size="16" class="spin" />{{ dialog.pending ? '正在处理…' : dialogTitle }}</button>
+        </template>
+        <template v-else-if="dialog.kind === 'upload'">
+          <button type="button" class="button button-white" @click="closeDialog()">取消</button>
         </template>
         <template v-else-if="dialog.kind === 'transfer'">
           <template v-if="dialog.outcomes">

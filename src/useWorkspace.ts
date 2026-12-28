@@ -6,6 +6,7 @@ import type { OpenIntent } from './files'
 import { canMoveEntries, isAncestorDirectory } from './useEntryDrag'
 import type { EntryTarget } from './useEntryDrag'
 import { uploadFolderContents } from './folderUpload'
+import type { UploadMode } from './uploadSelection'
 import { batchSummary, runBatch } from './workspaceBatch'
 import type { BatchMode, BatchOutcome } from './workspaceBatch'
 import { useWorkspaceSelection } from './workspaceSelection'
@@ -32,7 +33,8 @@ type TransferForm = {
   checks: TransferCheck[]; applyToAll: boolean; dropped: boolean
 }
 type ArchiveForm = { kind: 'archive'; entry?: Entry; paths: string[]; format: ArchiveFormat; error: string }
-type Dialog = Details | Preview | Editor | OperationForm | DeleteForm | BatchForm | TransferForm | ArchiveForm
+type UploadForm = { kind: 'upload'; mode: UploadMode }
+type Dialog = Details | Preview | Editor | OperationForm | DeleteForm | BatchForm | TransferForm | ArchiveForm | UploadForm
 type UploadProgress = { phase: 'directory' | 'file'; name: string; done: number; total: number }
 type ArchiveTask = { format: ArchiveFormat } & (
   { state: 'preparing' | 'handed-off' | 'expired' } | { state: 'ready'; filename: string; href: string } | { state: 'failed'; error: string }
@@ -450,6 +452,7 @@ export function useWorkspace() {
         : await api.create(destination, form === 'new-folder' ? 'directory' : 'file')
       if (dialog.value !== panel) return
       dialog.value = null
+      if (form === 'new-file') openEntry(result)
       flash(`${operationLabel[form]}成功：${result.name}`)
       void load()
     } catch (reason) {
@@ -718,6 +721,18 @@ export function useWorkspace() {
     if (panel?.kind === 'transfer' && panel.outcomes) void load()
   }
 
+  function startUpload(mode: UploadMode) {
+    if (!active() || upload.value || dialog.value) return
+    dialog.value = { kind: 'upload', mode }
+  }
+
+  function submitUpload(files: File[]) {
+    const panel = dialog.value
+    if (panel?.kind !== 'upload' || !files.length || upload.value || !active()) return
+    dialog.value = null
+    return panel.mode === 'folder' ? uploadFolder(files) : uploadFiles(files)
+  }
+
   async function uploadFiles(files: File[]) {
     if (!files.length || upload.value || !active()) return
     const folder = path.value
@@ -837,6 +852,6 @@ export function useWorkspace() {
     ...selection, startBatch, submitBatch, moveEntriesTo, submitTransfer, transferConflicts, pendingTransferConflicts, transferConflict,
     resolveTransferConflict, openTransferTarget, archiveTask, startArchive, submitArchive, archiveDownloadStarted, dismissArchive,
     connect, disconnect, load, navigate, changeSort, openEntry, openDetails, confirmOpen, mediaFailed, saveEditor, startOperation, submitOperation,
-    startDelete, confirmDelete, closeDialog, uploadFiles, uploadFolder, download, flash,
+    startDelete, confirmDelete, closeDialog, startUpload, submitUpload, uploadFiles, uploadFolder, download, flash,
   }
 }
