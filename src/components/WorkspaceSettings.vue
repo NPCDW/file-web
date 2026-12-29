@@ -3,14 +3,16 @@ import { computed, reactive, ref } from 'vue'
 import { AlertCircle, Folder, LoaderCircle, Plus, Save, X } from 'lucide-vue-next'
 import { messageOf } from '../api'
 import type { Settings, SettingsPatch, StartupField } from '../api'
+import type { StorageInfo } from '../api'
 import { MIB, TEXT_LIMIT } from '../files'
 import { layoutLabels, parseMib } from '../preferences'
 import type { Preferences } from '../preferences'
 import type { ThemePreference } from '../useTheme'
+import StoragePanel from './StoragePanel.vue'
 
 const theme = defineModel<ThemePreference>('theme', { required: true })
 const props = defineProps<{
-  path: string; settings: Settings; saving: boolean
+  path: string; settings: Settings; saving: boolean; storage: StorageInfo | null
   updateSettings: (changes: SettingsPatch) => Promise<Settings>
   addShortcut: (path: string) => Promise<Settings>
 }>()
@@ -103,7 +105,7 @@ async function remove(target: string) {
   if (props.saving) return
   shortcutError.value = ''
   try {
-    await props.updateSettings({ preferences: { shortcuts: preferences.value.shortcuts.filter(path => path !== target) } })
+    await props.updateSettings({ preferences: { removeShortcut: target } })
   } catch (reason) {
     shortcutError.value = messageOf(reason)
   }
@@ -153,6 +155,8 @@ async function savePreferences() {
   </section>
 
   <div class="settings-panels">
+    <p v-if="settings.configError" class="notice notice-error" role="alert">待重启配置当前无法验证：{{ settings.configError }}。运行中的目录仍可使用，修正启动参数后再重启。</p>
+    <section v-if="storage" class="file-panel settings-panel" aria-label="存储空间"><StoragePanel :storage="storage" /></section>
     <section class="file-panel settings-panel" aria-labelledby="appearance-heading">
       <h2 id="appearance-heading">外观</h2>
       <p id="theme-hint">主题立即生效，仅保存在当前浏览器。</p>

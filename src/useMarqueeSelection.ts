@@ -24,11 +24,13 @@ export function intersectingPaths(rect: Rect, items: readonly SelectionItem[], p
 export function useMarqueeSelection(
   surface: Ref<HTMLElement | undefined>, enabled: () => boolean,
   selected: () => readonly string[], replaceSelection: (paths: Iterable<string>) => void, onStart: () => void,
+  pathsInRect?: (rect: Rect) => readonly string[],
 ) {
   const rectangle = shallowRef<Rect>()
   let gesture: {
     element: HTMLElement; view: Window; pointerId: number; start: Point; origin: Point; current: Point;
     previous: readonly string[]; initial: readonly string[]; dragging: boolean;
+    bounds?: DOMRect; items?: SelectionItem[];
   } | undefined
   let suppressClick = false
 
@@ -40,17 +42,31 @@ export function useMarqueeSelection(
     }
   }
 
-  function update() {
+  function update(event?: Event) {
     const current = gesture
     if (!current?.dragging) return
-    const bounds = current.element.getBoundingClientRect()
     const rect = selectionRect(current.start, point(current.element, current.current))
     rectangle.value = rect
-    const items = Array.from(current.element.querySelectorAll<HTMLElement>('[data-entry-path]'), element => {
-      const item = element.getBoundingClientRect()
-      return { path: element.dataset.entryPath!, rect: { left: item.left - bounds.left, top: item.top - bounds.top, width: item.width, height: item.height } }
-    })
-    replaceSelection(intersectingPaths(rect, items, current.previous))
+    if (pathsInRect) {
+      replaceSelection(new Set([...current.previous, ...pathsInRect(rect)]))
+      return
+    }
+    if (!current.items || event?.type === 'scroll' || event?.type === 'resize') {
+      current.bounds = current.element.getBoundingClientRect()
+      current.items = Array.from(current.element.querySelectorAll<HTMLElement>('[data-entry-path]'), element => {
+        const item = element.getBoundingClientRect()
+        return {
+          path: element.dataset.entryPath!,
+          rect: {
+            left: item.left - current.bounds!.left,
+            top: item.top - current.bounds!.top,
+            width: item.width,
+            height: item.height,
+          },
+        }
+      })
+    }
+    replaceSelection(intersectingPaths(rect, current.items, current.previous))
   }
 
   function move(event: PointerEvent) {
@@ -77,6 +93,7 @@ export function useMarqueeSelection(
     current.view.removeEventListener('pointerup', finish)
     current.view.removeEventListener('pointercancel', pointerCancel)
     current.view.removeEventListener('scroll', update, true)
+    current.view.removeEventListener('resize', update)
     current.view.removeEventListener('blur', cancel)
     current.view.removeEventListener('keydown', keydown)
     current.element.removeEventListener('lostpointercapture', pointerCancel)
@@ -124,6 +141,7 @@ export function useMarqueeSelection(
     view.addEventListener('pointerup', finish)
     view.addEventListener('pointercancel', pointerCancel)
     view.addEventListener('scroll', update, true)
+    view.addEventListener('resize', update)
     view.addEventListener('blur', cancel)
     view.addEventListener('keydown', keydown)
     element.addEventListener('lostpointercapture', pointerCancel)

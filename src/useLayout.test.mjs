@@ -25,9 +25,9 @@ test('the browser follows the server default until the user switches layouts', t
   const first = load()
 
   assert.equal(first.layout.value, undefined)
-  defaultLayout.value = 'compact'
-  assert.equal(first.layout.value, 'compact')
-  first.setLayout('compact')
+  defaultLayout.value = 'grid'
+  assert.equal(first.layout.value, 'grid')
+  first.setLayout('grid')
   assert.equal(stored.size, 0)
   defaultLayout.value = 'list'
   assert.equal(first.layout.value, 'list')
@@ -39,9 +39,19 @@ test('the browser follows the server default until the user switches layouts', t
   assert.equal(defaultLayout.value, 'list')
   assert.equal(load().layout.value, 'grid')
 
-  defaultLayout.value = 'compact'
+  defaultLayout.value = 'grid'
   assert.equal(first.layout.value, 'grid')
   assert.equal(load().layout.value, 'grid')
+})
+
+test('a saved compact layout migrates to the grid layout', t => {
+  const stored = new Map([[storageKey, 'compact']])
+  mockStorage(t, {
+    getItem: key => stored.get(key) ?? null,
+    setItem: (key, value) => stored.set(key, value),
+  })
+  const selection = useLayout(() => 'list')
+  assert.equal(selection.layout.value, 'grid')
 })
 
 test('an invalid saved layout falls back to the server default', t => {
@@ -52,8 +62,8 @@ test('an invalid saved layout falls back to the server default', t => {
 test('storage errors do not prevent switching layouts for the current page', t => {
   const unavailable = () => { throw new Error('Storage unavailable') }
   mockStorage(t, { getItem: unavailable, setItem: unavailable })
-  const { layout, setLayout } = useLayout(() => 'compact')
-  assert.equal(layout.value, 'compact')
+  const { layout, setLayout } = useLayout(() => 'grid')
+  assert.equal(layout.value, 'grid')
   setLayout('list')
   assert.equal(layout.value, 'list')
 })

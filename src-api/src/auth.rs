@@ -13,7 +13,6 @@ use subtle::ConstantTimeEq;
 use crate::error::{Error, Result};
 use crate::{App, random_id};
 
-const SESSION_NAME: &str = "file_web_session";
 const SESSION_TTL: Duration = Duration::from_secs(12 * 60 * 60);
 const MAX_SESSIONS: usize = 1024;
 
@@ -35,6 +34,7 @@ impl<S: Send + Sync> FromRequestParts<S> for Session {
 pub(crate) struct Auth {
     token_hash: [u8; 32],
     secure: bool,
+    session_name: String,
     sessions: Mutex<HashMap<String, Instant>>,
 }
 
@@ -49,11 +49,12 @@ pub(crate) fn validate_token(token: &str) -> std::io::Result<()> {
 }
 
 impl Auth {
-    pub fn new(token: &str, secure: bool) -> std::io::Result<Self> {
+    pub fn new(token: &str, secure: bool, session_name: &str) -> std::io::Result<Self> {
         validate_token(token)?;
         Ok(Self {
             token_hash: Sha256::digest(token).into(),
             secure,
+            session_name: session_name.to_owned(),
             sessions: Mutex::default(),
         })
     }
@@ -68,7 +69,7 @@ impl Auth {
     }
 
     fn valid_session<'a>(&self, headers: &'a HeaderMap) -> Option<&'a str> {
-        cookie(headers).filter(|id| {
+        cookie(headers, &self.session_name).filter(|id| {
             self.sessions
                 .lock()
                 .ok()
@@ -80,19 +81,21 @@ impl Auth {
     fn set_cookie(&self, id: &str, max_age: u64) -> Result<HeaderValue> {
         let secure = if self.secure { "; Secure" } else { "" };
         HeaderValue::from_str(&format!(
-            "{SESSION_NAME}={id}; Path=/api; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}"
+            "{}={id}; Path=/api; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}",
+            self.session_name
         ))
         .map_err(|_| Error::internal())
     }
 }
 
-fn cookie(headers: &HeaderMap) -> Option<&str> {
+fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let prefix = format!("{name}=");
     headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|value| value.split(';'))
-        .find_map(|pair| pair.trim().strip_prefix("file_web_session="))
+        .find_map(|pair| pair.trim().strip_prefix(&prefix))
 }
 
 pub(crate) async fn allow_mutation(request: Request, next: Next) -> Result<Response> {
@@ -139,7 +142,7 @@ pub(crate) async fn login(State(app): State<Arc<App>>, headers: HeaderMap) -> Re
     let mut sessions = app.auth.sessions.lock().map_err(|_| Error::internal())?;
     let now = Instant::now();
     sessions.retain(|_, expiry| *expiry > now);
-    if let Some(previous) = cookie(&headers) {
+    if let Some(previous) = cookie(&headers, &app.auth.session_name) {
         sessions.remove(previous);
     }
     if sessions.len() >= MAX_SESSIONS
@@ -155,7 +158,7 @@ pub(crate) async fn login(State(app): State<Arc<App>>, headers: HeaderMap) -> Re
 }
 
 pub(crate) async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Response> {
-    if let Some(id) = cookie(&headers) {
+    if let Some(id) = cookie(&headers, &app.auth.session_name) {
         app.auth
             .sessions
             .lock()

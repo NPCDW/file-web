@@ -34,8 +34,8 @@ async function readChildren(path: string) {
   if (current && 'pending' in current) return
   listings.set(path, { pending: true })
   try {
-    const { entries } = await api.list(path, false, controller.signal)
-    const directories = entries.filter(entry => entry.kind === 'directory').sort((a, b) => collator.compare(a.name, b.name))
+    const { entries } = await api.listDirectories(path, controller.signal)
+    const directories = entries.sort((a, b) => collator.compare(a.name, b.name))
     if (controller.signal.aborted) return
     listings.set(path, { entries: directories })
     return directories

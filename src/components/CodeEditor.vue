@@ -1,12 +1,15 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import * as monaco from 'monaco-editor'
+import * as monaco from 'monaco-editor/esm/vs/editor/editor.api'
+import type * as MonacoTypes from 'monaco-editor'
 import EditorWorker from 'monaco-editor/esm/vs/editor/editor.worker.js?worker'
 import CssWorker from 'monaco-editor/esm/vs/language/css/css.worker.js?worker'
 import HtmlWorker from 'monaco-editor/esm/vs/language/html/html.worker.js?worker'
 import JsonWorker from 'monaco-editor/esm/vs/language/json/json.worker.js?worker'
 import TypeScriptWorker from 'monaco-editor/esm/vs/language/typescript/ts.worker.js?worker'
 import { listEditorLanguages, resolveEditorLanguage } from '../editorLanguages'
+import { applyEditorChanges } from '../editorLineEndings'
+import { monacoLanguageRegistrations } from '../monacoLanguages'
 import EditorLanguagePicker from './EditorLanguagePicker.vue'
 
 globalThis.MonacoEnvironment = {
@@ -24,17 +27,50 @@ const editorTheme = (dark: boolean) => dark ? 'vs-dark' : 'vs'
 const emit = defineEmits<{ 'update:modelValue': [value: string]; error: [] }>()
 const host = ref<HTMLElement>()
 const detectedLanguage = ref<string | null>(null)
-const languages = listEditorLanguages(monaco.languages.getLanguages())
+const languages = listEditorLanguages(monacoLanguageRegistrations)
+const basicLanguageModules = import.meta.glob('../../node_modules/monaco-editor/esm/vs/basic-languages/*/*.contribution.js')
+const languageContributions: Record<string, () => Promise<unknown>> = {
+  css: () => import('monaco-editor/esm/vs/language/css/monaco.contribution'),
+  html: () => import('monaco-editor/esm/vs/language/html/monaco.contribution'),
+  json: () => import('monaco-editor/esm/vs/language/json/monaco.contribution'),
+  javascript: () => import('monaco-editor/esm/vs/language/typescript/monaco.contribution'),
+  typescript: () => import('monaco-editor/esm/vs/language/typescript/monaco.contribution'),
+}
 const mode = ref<string | null>(null)
 const language = computed(() => resolveEditorLanguage(mode.value, detectedLanguage.value ?? 'plaintext'))
-let instance: monaco.editor.IStandaloneCodeEditor | undefined
-let model: monaco.editor.ITextModel | undefined
-let change: monaco.IDisposable | undefined
+let instance: MonacoTypes.editor.IStandaloneCodeEditor | undefined
+let model: MonacoTypes.editor.ITextModel | undefined
+let change: MonacoTypes.IDisposable | undefined
+let sourceText = ''
+let modelText = ''
+
+async function loadLanguage(id: string) {
+  const service = languageContributions[id]
+  if (service) {
+    await service()
+    return
+  }
+  const contribution = Object.entries(basicLanguageModules).find(([path]) => path.endsWith('/' + id + '/' + id + '.contribution.js'))?.[1]
+  if (contribution) await contribution()
+}
+
+function detectLanguage(path: string) {
+  const filename = path.split('/').at(-1)?.toLowerCase() ?? ''
+  const named = monacoLanguageRegistrations.find(item => ('filenames' in item ? item.filenames : []).some(name => name.toLowerCase() === filename))
+  if (named) return named.id
+  const extension = monacoLanguageRegistrations
+    .flatMap(item => item.extensions.map(value => ({ id: item.id, value: value.toLowerCase() })))
+    .filter(item => filename.endsWith(item.value))
+    .sort((left, right) => right.value.length - left.value.length)[0]
+  return extension?.id ?? 'plaintext'
+}
 
 onMounted(() => {
   if (!host.value) return
   try {
-    model = monaco.editor.createModel(props.modelValue, props.asText ? 'plaintext' : undefined, monaco.Uri.from({ scheme: 'inmemory', path: '/' + props.path }))
+    sourceText = props.modelValue
+    model = monaco.editor.createModel(props.modelValue, 'plaintext', monaco.Uri.from({ scheme: 'inmemory', path: '/' + props.path }))
+    modelText = model.getValue()
     instance = monaco.editor.create(host.value, {
       model,
       theme: editorTheme(props.dark),
@@ -49,8 +85,14 @@ onMounted(() => {
       renderLineHighlight: 'all',
       padding: { top: 12, bottom: 12 },
     })
-    change = model.onDidChangeContent(() => { if (model) emit('update:modelValue', model.getValue(undefined, true)) })
-    detectedLanguage.value = model.getLanguageId()
+    change = model.onDidChangeContent(event => {
+      if (!model) return
+      const before = modelText
+      sourceText = applyEditorChanges(sourceText, before, event.changes, model.getEOL())
+      modelText = model.getValue()
+      emit('update:modelValue', sourceText)
+    })
+    detectedLanguage.value = props.asText ? 'plaintext' : detectLanguage(props.path)
     instance.focus()
   } catch {
     emit('error')
@@ -58,7 +100,11 @@ onMounted(() => {
 })
 
 watch(language, id => {
-  if (model && id !== model.getLanguageId()) monaco.editor.setModelLanguage(model, id)
+  const target = model
+  if (!target || id === target.getLanguageId()) return
+  void loadLanguage(id).then(() => {
+    if (model === target && id !== target.getLanguageId()) monaco.editor.setModelLanguage(target, id)
+  })
 })
 watch(() => props.dark, dark => { if (instance) monaco.editor.setTheme(editorTheme(dark)) })
 watch(() => props.readonly, readOnly => instance?.updateOptions({ readOnly: readOnly ?? false }))

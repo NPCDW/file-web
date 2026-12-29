@@ -6,7 +6,8 @@ const storageKey = 'file-web-layout'
 function readLayout(): Layout | undefined {
   try {
     const value = localStorage.getItem(storageKey)
-    if (value === 'list' || value === 'compact' || value === 'grid') return value
+    if (value === 'list' || value === 'grid') return value
+    if (value === 'compact') return 'grid'
   } catch {
     // Storage can be disabled; fall back to the server default.
   }

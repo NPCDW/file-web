@@ -56,7 +56,7 @@ impl Default for Config {
 enum Layout {
     List,
     #[default]
-    Compact,
+    #[serde(alias = "compact")]
     Grid,
 }
 
@@ -183,6 +183,8 @@ pub(crate) struct SettingsView {
     preferences: Preferences,
     overridden: Vec<&'static str>,
     pending_restart: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_error: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -205,6 +207,8 @@ struct PreferencesPatch {
     max_bytes: Option<Option<u64>>,
     auto_bytes: Option<u64>,
     shortcuts: Option<Vec<String>>,
+    add_shortcut: Option<String>,
+    remove_shortcut: Option<String>,
     layout: Option<Layout>,
 }
 
@@ -254,6 +258,15 @@ impl SettingsPatch {
             if let Some(value) = patch.shortcuts {
                 preferences.shortcuts = value;
             }
+            if let Some(value) = patch.add_shortcut {
+                if validate_path(&value, false).is_err() || preferences.shortcuts.contains(&value) {
+                    return Err(Error(StatusCode::BAD_REQUEST, "快捷目录无效或已存在"));
+                }
+                preferences.shortcuts.push(value);
+            }
+            if let Some(value) = patch.remove_shortcut {
+                preferences.shortcuts.retain(|path| path != &value);
+            }
             if let Some(value) = patch.layout {
                 preferences.layout = value;
             }
@@ -266,7 +279,9 @@ pub(crate) struct ConfigStore {
     base: PathBuf,
     path: PathBuf,
     env: Overrides,
+    cookie_name: String,
     running: Runtime,
+    saved: Mutex<Config>,
     transaction: Mutex<()>,
 }
 
@@ -282,6 +297,7 @@ impl ConfigStore {
         if !fs::symlink_metadata(&dir)?.is_dir() {
             return Err(invalid("config 必须是实际目录，不能是符号链接"));
         }
+        let session_cookie_name = cookie_name(&load_instance_id(&dir)?);
         let path = dir.join(CONFIG_NAME);
         let saved = match read_config(&path) {
             Ok(saved) => saved,
@@ -308,7 +324,9 @@ impl ConfigStore {
                 base,
                 path,
                 env,
+                cookie_name: session_cookie_name,
                 running,
+                saved: Mutex::new(saved.clone()),
                 transaction: Mutex::new(()),
             },
             settings,
@@ -316,18 +334,55 @@ impl ConfigStore {
         ))
     }
 
+    pub fn cookie_name(&self) -> &str {
+        &self.cookie_name
+    }
+
     pub fn view(&self) -> Result<SettingsView> {
         let _guard = self.transaction.lock().map_err(|_| Error::internal())?;
-        let saved = read_config(&self.path).map_err(config_read_error)?;
-        self.describe(saved)
+        let (saved, read_error) = match read_config(&self.path) {
+            Ok(saved) => (saved, None),
+            Err(error) => (
+                self.saved
+                    .lock()
+                    .map(|saved| saved.clone())
+                    .unwrap_or_default(),
+                Some(error),
+            ),
+        };
+        let mut view = self.describe(saved)?;
+        if read_error.is_some() {
+            view.config_error = Some("配置文件无法读取或解析，正在使用上次有效配置".into());
+            view.pending_restart = true;
+        }
+        Ok(view)
     }
 
     pub fn update(&self, patch: SettingsPatch) -> Result<SettingsView> {
         let _guard = self.transaction.lock().map_err(|_| Error::internal())?;
-        let mut saved = read_config(&self.path).map_err(config_read_error)?;
+        let mut saved = read_config(&self.path).unwrap_or_else(|_| {
+            self.saved
+                .lock()
+                .map(|saved| saved.clone())
+                .unwrap_or_default()
+        });
         let previous = saved.clone();
+        let startup_changed = patch.bind.is_some()
+            || patch.root.is_some()
+            || patch.web_root.is_some()
+            || patch.token.is_some()
+            || patch.secure_cookies.is_some()
+            || patch.upload_limit.is_some();
         patch.apply(&mut saved, &self.env)?;
-        let view = self.describe(saved.clone())?;
+        saved
+            .preferences
+            .validate()
+            .map_err(|_| Error(StatusCode::BAD_REQUEST, "预览和编辑大小限制或快捷目录无效"))?;
+        let view = match resolve(&self.base, &self.base.join("config"), &self.env, &saved) {
+            Ok((runtime, _)) => self.describe_resolved(saved.clone(), runtime),
+            Err(_) if !startup_changed => self.describe(saved.clone())?,
+            Err(message) => return Err(Error(StatusCode::BAD_REQUEST, message)),
+        };
         if saved != previous {
             write_config(&self.path, &saved, false).map_err(|err| {
                 if err.kind() == io::ErrorKind::InvalidInput {
@@ -336,15 +391,31 @@ impl ConfigStore {
                     Error(StatusCode::INTERNAL_SERVER_ERROR, "无法写入配置文件")
                 }
             })?;
+            *self.saved.lock().map_err(|_| Error::internal())? = saved.clone();
         }
         Ok(view)
     }
 
     fn describe(&self, saved: Config) -> Result<SettingsView> {
         let dir = self.base.join("config");
-        let (runtime, _) = resolve(&self.base, &dir, &self.env, &saved)
-            .map_err(|message| Error(StatusCode::BAD_REQUEST, message))?;
-        Ok(SettingsView {
+        match resolve(&self.base, &dir, &self.env, &saved) {
+            Ok((runtime, _)) => Ok(self.describe_resolved(saved, runtime)),
+            Err(message) => Ok(SettingsView {
+                bind: self.running.bind,
+                root: self.running.root.clone(),
+                web_root: self.running.web_root.clone(),
+                secure_cookies: self.running.secure_cookies,
+                upload_limit: self.running.upload_limit,
+                preferences: saved.preferences,
+                overridden: self.env.fields(),
+                pending_restart: true,
+                config_error: Some(message.to_owned()),
+            }),
+        }
+    }
+
+    fn describe_resolved(&self, saved: Config, runtime: Runtime) -> SettingsView {
+        SettingsView {
             pending_restart: runtime != self.running,
             bind: runtime.bind,
             root: runtime.root,
@@ -353,7 +424,8 @@ impl ConfigStore {
             upload_limit: runtime.upload_limit,
             preferences: saved.preferences,
             overridden: self.env.fields(),
-        })
+            config_error: None,
+        }
     }
 }
 
@@ -424,6 +496,51 @@ fn resolve(
     Ok((runtime, settings))
 }
 
+pub(crate) fn cookie_name(instance_id: &str) -> String {
+    let digest = Sha256::digest(instance_id.as_bytes());
+    let suffix = digest[..12]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!("file_web_session_{suffix}")
+}
+
+fn load_instance_id(directory: &Path) -> io::Result<String> {
+    let path = directory.join("instance-id");
+    match read_instance_id(&path) {
+        Ok(id) => return Ok(id),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+
+    let id = random_id().map_err(|_| io::Error::other("无法生成实例编号"))?;
+    let mut staged = tempfile::NamedTempFile::new_in(directory)?;
+    staged.write_all(id.as_bytes())?;
+    staged.as_file().sync_all()?;
+    match staged.persist_noclobber(&path) {
+        Ok(_) => Ok(id),
+        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => read_instance_id(&path),
+        Err(error) => Err(error.error),
+    }
+}
+
+fn read_instance_id(path: &Path) -> io::Result<String> {
+    let flags = (OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(invalid("实例编号必须是常规文件"));
+    }
+    let mut bytes = Vec::new();
+    file.take(257).read_to_end(&mut bytes)?;
+    if bytes.is_empty() || bytes.len() > 256 || !bytes.iter().all(u8::is_ascii_graphic) {
+        return Err(invalid("实例编号文件无效"));
+    }
+    String::from_utf8(bytes).map_err(invalid)
+}
+
 fn optional_env(name: &str) -> io::Result<Option<String>> {
     match env::var(name) {
         Ok(value) => Ok(Some(value)),
@@ -475,11 +592,4 @@ fn write_config(path: &Path, saved: &Config, new: bool) -> io::Result<()> {
 
 fn invalid(message: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
-}
-
-fn config_read_error(_: io::Error) -> Error {
-    Error(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "无法读取配置文件或配置格式无效",
-    )
 }

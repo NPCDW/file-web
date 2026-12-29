@@ -42,7 +42,8 @@ export function useEntryDrag(
   const selectionIsCurrent = computed(() => selected().every(isCurrent))
   let gesture: {
     element: HTMLElement; doc: Document; view: Window; pointerId: number;
-    origin: Point; pointer: Point; sources: Entry[]; batch: boolean; directory: string; dragging: boolean;
+    origin: Point; pointer: Point; sources: Entry[]; kinds: ReadonlyMap<string, Entry['kind']>;
+    batch: boolean; directory: string; dragging: boolean;
   } | undefined
   let suppressClick = false
 
@@ -67,7 +68,7 @@ export function useEntryDrag(
       && items.every((item, index) => sameEntry(item, current.sources[index]))
   }
 
-  function targetAt(doc: Document, x: number, y: number): ResolvedTarget | undefined {
+  function targetAt(doc: Document, x: number, y: number, kinds: ReadonlyMap<string, Entry['kind']>): ResolvedTarget | undefined {
     const hit = doc.elementFromPoint?.(x, y)
     const element = hit?.closest?.('[data-entry-path], [data-drop-path]')
     if (!element) return undefined
@@ -75,23 +76,22 @@ export function useEntryDrag(
     if (dropPath !== null) return { path: dropPath, kind: 'directory', navigation: true }
     const entryPath = element.getAttribute('data-entry-path')
     if (entryPath === null) return undefined
-    const kind = entries().find(item => item.path === entryPath)?.kind
+    const kind = kinds.get(entryPath)
     return kind ? { path: entryPath, kind } : undefined
   }
 
   function validTarget(entry: ResolvedTarget): boolean {
     const current = gesture
     if (!current) return false
-    const kinds = new Map(entries().map(item => [item.path, item.kind]))
-    if (!sourcesValid(current, kinds)) return false
+    if (!sourcesValid(current, current.kinds)) return false
     const validLocation = entry.navigation
       ? entry.kind === 'directory' && isAncestorDirectory(directory(), entry.path)
-      : kinds.get(entry.path) === entry.kind
+      : current.kinds.get(entry.path) === entry.kind
     return validLocation && canMoveEntries(current.sources, entry)
   }
 
   function refreshTarget(current: NonNullable<typeof gesture>): ResolvedTarget | undefined {
-    const target = targetAt(current.doc, current.pointer.x, current.pointer.y)
+    const target = targetAt(current.doc, current.pointer.x, current.pointer.y, current.kinds)
     const valid = target && validTarget(target) ? target : undefined
     targetPath.value = valid?.path
     return valid
@@ -137,8 +137,7 @@ export function useEntryDrag(
     current.pointer = { x: event.clientX, y: event.clientY }
     if (!current.dragging) {
       if (Math.hypot(event.clientX - current.origin.x, event.clientY - current.origin.y) < 5) return
-      const kinds = new Map(entries().map(item => [item.path, item.kind]))
-      if (!sourcesValid(current, kinds)) return cancel()
+      if (!sourcesValid(current, current.kinds)) return cancel()
       current.dragging = true
       current.element.setPointerCapture?.(current.pointerId)
       onStart?.()
@@ -157,6 +156,7 @@ export function useEntryDrag(
     if (!current || event.pointerId !== current.pointerId) return
     if (!current.dragging || event.button !== 0) return cancel()
     current.pointer = { x: event.clientX, y: event.clientY }
+    current.kinds = new Map(entries().map(item => [item.path, item.kind]))
     const valid = refreshTarget(current)
     const sources = current.sources
     const isBatch = current.batch
@@ -178,6 +178,7 @@ export function useEntryDrag(
     gesture = {
       element, doc, view, pointerId: event.pointerId,
       origin, pointer: origin, sources, batch: isBatch, directory: directory(), dragging: false,
+      kinds: new Map(entries().map(item => [item.path, item.kind])),
     }
     view.addEventListener('pointermove', pointerMove)
     view.addEventListener('pointerup', finish)

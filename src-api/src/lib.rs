@@ -5,10 +5,12 @@ mod error;
 mod files;
 mod routes;
 
+use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use axum::Router;
 use axum::extract::Request;
@@ -24,7 +26,7 @@ use archives::Archives;
 use auth::Auth;
 use config::{ConfigStore, Overrides};
 use error::{Error, Result};
-use files::Files;
+use files::{CopyProgress, Files};
 
 pub struct Settings {
     pub root: PathBuf,
@@ -40,8 +42,11 @@ pub struct App {
     web_root: Option<PathBuf>,
     auth: Auth,
     upload_limit: u64,
+    upload_staging_bytes: Arc<AtomicU64>,
+    upload_staging_limit: u64,
     writes: Arc<Mutex<()>>,
     config: Option<ConfigStore>,
+    pub(crate) copy_progress: Arc<Mutex<HashMap<String, Arc<CopyProgress>>>>,
 }
 
 impl App {
@@ -51,12 +56,17 @@ impl App {
 
     fn with_config(directory: &Path, env: Overrides) -> io::Result<(Self, SocketAddr)> {
         let (config, settings, address) = ConfigStore::open(directory, env)?;
-        let mut app = Self::new(settings)?;
+        let app = Self::new_with_cookie(settings, config.cookie_name().to_owned())?;
+        let mut app = app;
         app.config = Some(config);
         Ok((app, address))
     }
 
     pub fn new(settings: Settings) -> io::Result<Self> {
+        Self::new_with_cookie(settings, "file_web_session_standalone".to_owned())
+    }
+
+    fn new_with_cookie(settings: Settings, cookie_name: String) -> io::Result<Self> {
         let (root, web_root) = canonical_paths(&settings.root, &settings.web_root)?;
         if settings.upload_limit == 0 {
             return Err(io::Error::new(
@@ -64,14 +74,19 @@ impl App {
                 "FILE_WEB_UPLOAD_LIMIT 必须大于 0",
             ));
         }
+        let files = Files::new(&root)?;
+        files.cleanup_temps();
         Ok(Self {
-            files: Arc::new(Files::new(&root)?),
+            files: Arc::new(files),
             archives: Archives::default(),
             web_root,
-            auth: Auth::new(&settings.token, settings.secure_cookies)?,
+            auth: Auth::new(&settings.token, settings.secure_cookies, &cookie_name)?,
             upload_limit: settings.upload_limit,
+            upload_staging_bytes: Arc::default(),
+            upload_staging_limit: settings.upload_limit.saturating_mul(4),
             writes: Arc::default(),
             config: None,
+            copy_progress: Arc::default(),
         })
     }
 

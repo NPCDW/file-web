@@ -3,10 +3,10 @@ import { computed, onBeforeUnmount, ref } from 'vue'
 import { FolderUp, LoaderCircle, Upload } from 'lucide-vue-next'
 import { messageOf } from '../api'
 import { readUploadDrop } from '../uploadSelection'
-import type { UploadMode } from '../uploadSelection'
+import type { FolderFiles, UploadMode } from '../uploadSelection'
 
 const props = defineProps<{ mode: UploadMode }>()
-const emit = defineEmits<{ select: [files: File[]] }>()
+const emit = defineEmits<{ select: [files: FolderFiles] }>()
 const input = ref<HTMLInputElement>()
 const reading = ref(false)
 const error = ref('')

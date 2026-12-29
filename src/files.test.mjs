@@ -140,7 +140,7 @@ test('settings use authenticated GET and a partial JSON PATCH preserving null an
 
 test('failed settings requests report server errors and can be retried', async t => {
   const failure = Response.json({ error: '设置暂不可用。' }, { status: 503 })
-  const restored = { preferences: { layout: 'compact' } }
+  const restored = { preferences: { layout: 'grid' } }
   let attempts = 0
   t.mock.method(globalThis, 'fetch', async () => ++attempts === 1 ? failure : Response.json(restored))
   await assert.rejects(api.settings(), reason => reason instanceof ApiError && reason.status === 503 && reason.message.includes('设置暂不可用。'))

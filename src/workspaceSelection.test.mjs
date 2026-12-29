@@ -109,6 +109,26 @@ test('an empty iterable clears replacement selection', t => {
   assert.equal(selection.someSelected.value, false)
 })
 
+test('clearing the last selection cancels a pending select-all request', async t => {
+  for (const clearLast of [
+    ({ selection }) => selection.toggleSelection('alpha.txt', false),
+    ({ selection }) => selection.replaceSelection([]),
+    ({ entries }) => { entries.value = items.slice(1) },
+  ]) {
+    const state = fixture(t)
+    const { selection } = state
+    selection.toggleSelection('alpha.txt', true)
+    const load = Promise.withResolvers()
+    const selectAll = selection.selectAll(() => load.promise)
+    clearLast(state)
+    assert.equal(selection.selectedCount.value, 0)
+    assert.equal(selection.selectingAll.value, false)
+    load.resolve(true)
+    assert.equal(await selectAll, false)
+    assert.equal(selection.selectedCount.value, 0)
+  }
+})
+
 test('replacement selection is pruned by filters, refreshed entries and directory changes', t => {
   const { entries, filter, folder, selection } = fixture(t)
   selection.replaceSelection(items.map(item => item.path))
@@ -132,7 +152,7 @@ test('sorting and layout changes preserve selection; refreshed entries prune onl
   selection.selectVisible(true)
   reverse.value = true
   layout.value = 'grid'
-  layout.value = 'compact'
+  layout.value = 'list'
   assert.deepEqual(selection.selectedEntries.value.map(item => item.path), ['almanac', 'beta.txt', 'alpha.txt'])
   assert.equal(selection.allSelected.value, true)
   entries.value = [items[0], items[1], { path: 'new', name: 'new' }]

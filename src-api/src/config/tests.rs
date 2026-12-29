@@ -38,7 +38,7 @@ fn generates_private_defaults_once() {
     assert!(!settings.secure_cookies);
     let saved = read_config(file).unwrap();
     assert!(!saved.secure_cookies);
-    assert!(saved.preferences.layout == Layout::Compact);
+    assert!(saved.preferences.layout == Layout::Grid);
     assert_eq!(settings.upload_limit, 1024 * 1024 * 1024);
     assert!(settings.token.len() >= 32);
 
@@ -56,13 +56,14 @@ fn missing_fields_default_without_overriding_explicit_values() {
     fs::write(&store.path, format!("token: {token}\npreferences: {{}}\n")).unwrap();
     let (missing, settings, _) = ConfigStore::open(base.path(), Overrides::default()).unwrap();
     assert!(!settings.secure_cookies);
-    assert!(read_config(&missing.path).unwrap().preferences.layout == Layout::Compact);
+    assert!(read_config(&missing.path).unwrap().preferences.layout == Layout::Grid);
 
     let explicit = format!("token: {token}\nsecure_cookies: true\npreferences:\n  layout: list\n");
     fs::write(&store.path, &explicit).unwrap();
     let (_, settings, _) = ConfigStore::open(base.path(), Overrides::default()).unwrap();
     assert!(settings.secure_cookies);
     assert!(read_config(&store.path).unwrap().preferences.layout == Layout::List);
+    let migrated = fs::read(&store.path).unwrap();
 
     let env = Overrides {
         secure_cookies: Some(false),
@@ -70,24 +71,29 @@ fn missing_fields_default_without_overriding_explicit_values() {
     };
     let (_, settings, _) = ConfigStore::open(base.path(), env).unwrap();
     assert!(!settings.secure_cookies);
-    assert_eq!(fs::read_to_string(&store.path).unwrap(), explicit);
+    assert_eq!(fs::read(&store.path).unwrap(), migrated);
 }
 
 #[test]
-fn invalid_config_is_not_replaced_and_config_links_are_not_followed() {
+fn legacy_compact_layout_loads_and_saves_as_grid() {
+    let layout: Layout = serde_json::from_value(json!("compact")).unwrap();
+    assert!(layout == Layout::Grid);
+    assert_eq!(serde_json::to_value(layout).unwrap(), json!("grid"));
+}
+
+#[test]
+fn invalid_config_can_be_repaired_and_config_links_are_not_followed() {
     let base = tempfile::tempdir().unwrap();
     let (store, _, _) = ConfigStore::open(base.path(), Overrides::default()).unwrap();
     fs::write(&store.path, "preferences: [unclosed").unwrap();
     assert!(ConfigStore::open(base.path(), Overrides::default()).is_err());
-    let patch = serde_json::from_value(json!({"preferences":{"layout":"grid"}})).unwrap();
-    assert_eq!(
-        store.update(patch).err().unwrap().0,
-        StatusCode::INTERNAL_SERVER_ERROR
-    );
-    assert_eq!(
-        fs::read_to_string(&store.path).unwrap(),
-        "preferences: [unclosed"
-    );
+    let patch = serde_json::from_value(json!({"preferences":{"layout":"list"}})).unwrap();
+    let view = store.update(patch).unwrap();
+    assert_eq!(view.config_error, None);
+    assert!(matches!(
+        read_config(&store.path).unwrap().preferences.layout,
+        Layout::List
+    ));
 
     let elsewhere = base.path().join("elsewhere.yml");
     fs::rename(&store.path, &elsewhere).unwrap();
@@ -96,6 +102,44 @@ fn invalid_config_is_not_replaced_and_config_links_are_not_followed() {
     fs::rename(base.path().join("config"), base.path().join("original")).unwrap();
     symlink(base.path().join("original"), base.path().join("config")).unwrap();
     assert!(ConfigStore::open(base.path(), Overrides::default()).is_err());
+}
+
+#[test]
+fn shortcut_operations_apply_to_the_latest_saved_list() {
+    let base = tempfile::tempdir().unwrap();
+    let (store, _, _) = ConfigStore::open(base.path(), Overrides::default()).unwrap();
+    let add =
+        |path: &str| serde_json::from_value(json!({"preferences":{"addShortcut":path}})).unwrap();
+    store.update(add("one")).unwrap();
+    store.update(add("two")).unwrap();
+    assert_eq!(
+        read_config(&store.path).unwrap().preferences.shortcuts,
+        ["one", "two"]
+    );
+}
+
+#[test]
+fn instance_cookie_names_are_stable_and_separate() {
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let (first_store, _, _) = ConfigStore::open(first.path(), Overrides::default()).unwrap();
+    let (second_store, _, _) = ConfigStore::open(second.path(), Overrides::default()).unwrap();
+    let first_name = first_store.cookie_name().to_owned();
+    assert_eq!(first_name, first_store.cookie_name());
+    assert_ne!(first_name, second_store.cookie_name());
+}
+
+#[test]
+fn invalid_pending_startup_paths_keep_the_running_settings_available() {
+    let base = tempfile::tempdir().unwrap();
+    let (store, settings, _) = ConfigStore::open(base.path(), Overrides::default()).unwrap();
+    let mut saved = read_config(&store.path).unwrap();
+    saved.root = base.path().join("missing-root");
+    write_config(&store.path, &saved, false).unwrap();
+    let view = store.view().unwrap();
+    assert_eq!(view.root, settings.root);
+    assert!(view.pending_restart);
+    assert!(view.config_error.unwrap().contains("管理目录"));
 }
 
 #[test]
@@ -200,7 +244,10 @@ async fn default_session_cookie_keeps_attributes_except_secure() {
     assert_eq!(logout.status(), StatusCode::NO_CONTENT);
     assert_eq!(
         logout.headers()[header::SET_COOKIE],
-        "file_web_session=; Path=/api; HttpOnly; SameSite=Strict; Max-Age=0"
+        format!(
+            "{}=; Path=/api; HttpOnly; SameSite=Strict; Max-Age=0",
+            session.split('=').next().unwrap()
+        )
     );
 }
 
@@ -225,7 +272,7 @@ async fn authenticated_web_settings_persist_and_running_parameters_wait_for_rest
     let initial = body(response).await;
     assert_eq!(initial["pendingRestart"], false);
     assert_eq!(initial["secureCookies"], false);
-    assert_eq!(initial["preferences"]["layout"], "compact");
+    assert_eq!(initial["preferences"]["layout"], "grid");
     assert_eq!(initial["preferences"]["maxBytes"], Value::Null);
     assert!(!initial.to_string().contains(&token));
     assert!(initial.get("token").is_none());
@@ -237,8 +284,9 @@ async fn authenticated_web_settings_persist_and_running_parameters_wait_for_rest
         json!({"token":"short"}),
         json!({"preferences":{"shortcuts":["../no"]}}),
     ] {
+        let description = patch.to_string();
         let response = request(&app, "PATCH", endpoint, Some(&token), true, patch).await;
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{description}");
         assert_eq!(fs::read(&path).unwrap(), previous);
     }
 

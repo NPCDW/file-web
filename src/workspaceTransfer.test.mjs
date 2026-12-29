@@ -103,7 +103,7 @@ test('preflight and execution preserve Unicode paths and send a policy only when
   await api.copy(path, destination, false, 'rename')
   await api.move(path, destination)
   assert.deepEqual(requests, [
-    ['/api/transfer/check', 'POST', { mode: 'copy', source: path, destination }],
+    ['/api/transfer/check', 'POST', { mode: 'copy', source: path, destination, includeCount: true }],
     ['/api/copy', 'POST', { source: path, destination, conflict: 'rename' }],
     ['/api/move', 'POST', { source: path, destination }],
   ])

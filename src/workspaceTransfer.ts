@@ -1,11 +1,11 @@
 import { messageOf } from './api.ts'
 import type { TransferConflict, TransferPolicy } from './api.ts'
 import { runBatch } from './workspaceBatch.ts'
-import type { BatchOutcome } from './workspaceBatch.ts'
+import type { BatchOutcome, BatchResult } from './workspaceBatch.ts'
 
-export type TransferItem = { path: string; name: string; destination: string }
+export type TransferItem = { path: string; name: string; destination: string; itemCount?: number }
 export type TransferCheck = TransferItem & (
-  { state: 'ready' } | { state: 'conflict'; conflict: TransferConflict; policy?: TransferPolicy } | { state: 'failed'; error: string }
+  { state: 'ready'; itemCount: number } | { state: 'conflict'; conflict: TransferConflict; itemCount: number; policy?: TransferPolicy } | { state: 'failed'; error: string }
 )
 
 export const conflictChoices: Record<TransferConflict, { message: string; options: { policy: TransferPolicy; label: string }[] }> = {
@@ -41,7 +41,7 @@ export function applyConflictPolicy(checks: readonly TransferCheck[], policy: Tr
 
 export async function checkTransfers(items: readonly TransferItem[], handlers: {
   active(): boolean
-  check(item: TransferItem): Promise<{ conflict: TransferConflict | null }>
+  check(item: TransferItem): Promise<{ conflict: TransferConflict | null; itemCount?: number }>
 }) {
   const checks: TransferCheck[] = []
   let next = 0
@@ -50,9 +50,11 @@ export async function checkTransfers(items: readonly TransferItem[], handlers: {
       const index = next++
       const item = items[index]
       try {
-        const { conflict } = await handlers.check(item)
-        if (conflict === null) checks[index] = { ...item, state: 'ready' }
-        else if (typeof conflict === 'string' && Object.hasOwn(conflictChoices, conflict)) checks[index] = { ...item, state: 'conflict', conflict }
+        const response = await handlers.check(item)
+        const { conflict } = response
+        const itemCount = typeof response.itemCount === 'number' && Number.isSafeInteger(response.itemCount) && response.itemCount > 0 ? response.itemCount : 1
+        if (conflict === null) checks[index] = { ...item, state: 'ready', itemCount }
+        else if (typeof conflict === 'string' && Object.hasOwn(conflictChoices, conflict)) checks[index] = { ...item, state: 'conflict', conflict, itemCount }
         else throw new Error('文件服务返回了无法识别的冲突类型。')
       } catch (reason) {
         checks[index] = { ...item, state: 'failed', error: messageOf(reason) }
@@ -65,7 +67,7 @@ export async function checkTransfers(items: readonly TransferItem[], handlers: {
 
 export async function runCheckedTransfers(checks: readonly TransferCheck[], handlers: {
   active(): boolean
-  execute(item: TransferItem, policy?: TransferPolicy): Promise<{ path: string }>
+  execute(item: TransferItem, policy?: TransferPolicy, report?: (copied: number) => void): Promise<BatchResult>
   progress(current: { name: string; done: number; total: number }): void
 }) {
   if (checks.some(item => item.state === 'conflict' && !item.policy)) return null
@@ -73,7 +75,8 @@ export async function runCheckedTransfers(checks: readonly TransferCheck[], hand
   const { outcomes, stop } = await runBatch(ready, {
     active: handlers.active,
     progress: handlers.progress,
-    execute: item => handlers.execute(item, item.state === 'conflict' ? item.policy : undefined),
+    weight: item => item.itemCount ?? 1,
+    execute: (item, report) => handlers.execute(item, item.state === 'conflict' ? item.policy : undefined, report),
     failure: messageOf,
   })
   let index = 0

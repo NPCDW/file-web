@@ -1,4 +1,5 @@
 import { joinPath, parentPath, validatePath } from './files.ts'
+import type { FolderFiles } from './uploadSelection.ts'
 
 interface FolderUploadHandlers {
   create(path: string): Promise<unknown>
@@ -12,8 +13,25 @@ function planFolderUpload(destination: string, files: readonly File[]) {
   const encoder = new TextEncoder()
   const directories = new Set<string>()
   const seen = new Set<string>()
+  const seenDirectories = new Set<string>()
   const uploads: { file: File; name: string }[] = []
   let root: string | undefined
+
+  const providedDirectories = (files as FolderFiles).directories ?? []
+  for (const name of providedDirectories) {
+    const parts = name.split('/')
+    const path = joinPath(destination, name)
+    const segments = path.split('/')
+    if (validatePath(name) || validatePath(path) || encoder.encode(path).length > 4095 || segments.length > 128
+      || segments.some(part => part.startsWith('.file-web-tmp-') || encoder.encode(part).length > 255)) {
+      throw new Error('文件夹路径无效或过长：' + name)
+    }
+    root ??= parts[0]
+    if (parts[0] !== root) throw new Error('每次只能上传一个顶层文件夹。')
+    if (seenDirectories.has(name)) throw new Error('文件夹中存在重复路径：' + name)
+    seenDirectories.add(name)
+    directories.add(name)
+  }
 
   for (const file of files) {
     const name = file.webkitRelativePath

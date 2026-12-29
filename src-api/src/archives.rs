@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::io::{self, Read};
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, Instant};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
 use axum::http::StatusCode;
@@ -61,6 +62,7 @@ struct Store {
     jobs: Mutex<HashMap<String, Job>>,
     sweep_started: Once,
     quota: Arc<Quota>,
+    preparing: Arc<Semaphore>,
     downloads: Arc<Semaphore>,
     limits: Limits,
 }
@@ -70,6 +72,7 @@ struct Job {
     format: Format,
     filename: String,
     expires: Option<Instant>,
+    expires_at: Option<u64>,
     outcome: Outcome,
 }
 
@@ -83,6 +86,8 @@ enum Outcome {
 pub(crate) struct Create {
     paths: Vec<String>,
     format: Format,
+    #[serde(default)]
+    request_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -118,8 +123,14 @@ pub(crate) struct Created {
 #[serde(tag = "state", rename_all = "lowercase")]
 pub(crate) enum Status {
     Preparing,
-    Ready { filename: String },
-    Failed { error: &'static str },
+    Ready {
+        filename: String,
+        #[serde(rename = "expiresAt")]
+        expires_at: u64,
+    },
+    Failed {
+        error: &'static str,
+    },
 }
 
 pub(crate) struct Download {
@@ -141,13 +152,18 @@ impl Archives {
             jobs: Mutex::default(),
             sweep_started: Once::new(),
             quota: Arc::new(Quota::new(limits.disk_bytes)),
+            preparing: Arc::new(Semaphore::new(limits.preparing)),
             downloads: Arc::new(Semaphore::new(limits.downloads)),
             limits,
         }))
     }
 
     pub fn submit(&self, owner: String, files: Arc<Files>, request: Create) -> Result<Created> {
-        let Create { paths, format } = request;
+        let Create {
+            paths,
+            format,
+            request_id,
+        } = request;
         if paths.is_empty() {
             return Err(Error(StatusCode::BAD_REQUEST, "请选择需要归档的文件或目录"));
         }
@@ -170,19 +186,37 @@ impl Archives {
             end -= 1;
         }
         let filename = format!("{}.{}", &stem[..end], format.extension());
-        let id = random_id()?;
+        let id = request_id.unwrap_or(random_id()?);
+        if id.is_empty()
+            || id.len() > 128
+            || !id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        {
+            return Err(Error(StatusCode::BAD_REQUEST, "归档请求编号无效"));
+        }
         let store = &self.0;
         let limits = store.limits;
         store.sweep();
+        let prepare_permit = store.preparing.clone().try_acquire_owned().map_err(|_| {
+            Error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "归档准备任务已达并发上限，请稍后重试",
+            )
+        })?;
         {
             let mut jobs = store.jobs.lock().map_err(|_| Error::internal())?;
+            if let Some(job) = jobs.get(&id) {
+                if job.owner == owner {
+                    return Ok(Created { id });
+                }
+                return Err(Error(
+                    StatusCode::NOT_FOUND,
+                    "归档任务不存在、已过期或已下载",
+                ));
+            }
             if jobs.len() >= limits.jobs
                 || jobs.values().filter(|job| job.owner == owner).count() >= limits.session_jobs
-                || jobs
-                    .values()
-                    .filter(|job| matches!(job.outcome, Outcome::Preparing))
-                    .count()
-                    >= limits.preparing
             {
                 return Err(Error(
                     StatusCode::TOO_MANY_REQUESTS,
@@ -198,7 +232,15 @@ impl Archives {
                     owner,
                     format,
                     filename,
-                    expires: None,
+                    expires: Some(Instant::now() + limits.prepare_time + limits.sweep),
+                    expires_at: Some(
+                        SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis()
+                            .saturating_add((limits.prepare_time + limits.sweep).as_millis())
+                            as u64,
+                    ),
                     outcome: Outcome::Preparing,
                 },
             );
@@ -207,6 +249,7 @@ impl Archives {
         let store = Arc::clone(store);
         let job_id = id.clone();
         tokio::spawn(async move {
+            let _prepare_permit = prepare_permit;
             let quota = Arc::clone(&store.quota);
             let deadline = Instant::now() + limits.prepare_time;
             let result = tokio::task::spawn_blocking(move || {
@@ -218,6 +261,13 @@ impl Archives {
                 && let Some(job) = jobs.get_mut(&job_id)
             {
                 job.expires = Some(Instant::now() + limits.ttl);
+                job.expires_at = Some(
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis()
+                        .saturating_add(limits.ttl.as_millis()) as u64,
+                );
                 job.outcome = match result {
                     Ok(stage) => Outcome::Ready(stage),
                     Err(error) => Outcome::Failed(error.1),
@@ -248,6 +298,7 @@ impl Archives {
             Outcome::Preparing => Status::Preparing,
             Outcome::Ready(_) => Status::Ready {
                 filename: job.filename.clone(),
+                expires_at: job.expires_at.unwrap_or_default(),
             },
             Outcome::Failed(error) => Status::Failed { error },
         })
@@ -264,6 +315,12 @@ impl Archives {
         let format = job.format;
         let filename = job.filename.clone();
         let body = if head_only {
+            let _permit = self.0.downloads.clone().try_acquire_owned().map_err(|_| {
+                Error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "归档下载并发数已达上限，请稍后重试",
+                )
+            })?;
             Body::empty()
         } else {
             let permit = self.0.downloads.clone().try_acquire_owned().map_err(|_| {

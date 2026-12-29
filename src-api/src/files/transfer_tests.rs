@@ -8,6 +8,157 @@ fn dir(path: &Path) -> OwnedFd {
     fs::open(path, dir_flags(), Mode::empty()).unwrap()
 }
 
+#[test]
+fn startup_cleanup_removes_stale_temps_and_delete_preflights_them() {
+    let root = tempfile::tempdir().unwrap();
+    let nested = root.path().join("nested");
+    disk::create_dir(&nested).unwrap();
+    let stale = root.path().join(format!("{TEMP_PREFIX}stale"));
+    disk::write(&stale, b"stale").unwrap();
+    let stale_nested = nested.join(format!("{TEMP_PREFIX}stale-dir"));
+    disk::create_dir(&stale_nested).unwrap();
+    disk::write(stale_nested.join("child"), b"stale").unwrap();
+    let files = Files::new(root.path()).unwrap();
+    files.cleanup_temps();
+    assert!(!stale.exists());
+    assert!(!stale_nested.exists());
+
+    let tree = root.path().join("tree");
+    disk::create_dir(&tree).unwrap();
+    disk::write(tree.join("ordinary"), b"keep").unwrap();
+    disk::write(tree.join(format!("{TEMP_PREFIX}active")), b"active").unwrap();
+    assert_eq!(files.delete("tree").unwrap_err().0, StatusCode::CONFLICT);
+    assert_eq!(disk::read(tree.join("ordinary")).unwrap(), b"keep");
+}
+
+#[test]
+fn ordinary_copy_preserves_executable_and_private_mode_bits() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("program");
+    disk::write(&source, b"program").unwrap();
+    disk::set_permissions(&source, disk::Permissions::from_mode(0o751)).unwrap();
+    let files = Files::new(root.path()).unwrap();
+    files
+        .transfer(TransferMode::Copy, "program", "copy", None)
+        .unwrap();
+    assert_eq!(
+        disk::metadata(root.path().join("copy")).unwrap().mode() & 0o777,
+        0o751
+    );
+}
+
+#[test]
+fn staged_copy_publishes_a_file_replaced_at_the_source() {
+    let root = tempfile::tempdir().unwrap();
+    disk::write(root.path().join("file"), b"copied bytes").unwrap();
+    let files = Files::new(root.path()).unwrap();
+    let prepared = files
+        .prepare_transfer(TransferMode::Copy, "file", "copy", None, None)
+        .unwrap();
+    disk::write(root.path().join("new-version"), b"updated source").unwrap();
+    disk::rename(root.path().join("new-version"), root.path().join("file")).unwrap();
+
+    let result = files.publish_transfer(prepared).unwrap().finish().unwrap();
+    assert_eq!(result.changed_paths, ["file"]);
+    assert_eq!(
+        disk::read(root.path().join("copy")).unwrap(),
+        b"copied bytes"
+    );
+    assert_eq!(
+        disk::read(root.path().join("file")).unwrap(),
+        b"updated source"
+    );
+}
+
+#[test]
+fn staged_copy_reports_nested_edits_additions_and_removals() {
+    let root = tempfile::tempdir().unwrap();
+    let sub = root.path().join("tree/sub");
+    disk::create_dir_all(&sub).unwrap();
+    disk::write(sub.join("edited"), b"before").unwrap();
+    disk::write(sub.join("removed"), b"old").unwrap();
+    disk::write(sub.join("stable"), b"stable").unwrap();
+    let files = Files::new(root.path()).unwrap();
+    let prepared = files
+        .prepare_transfer(TransferMode::Copy, "tree", "copy", None, None)
+        .unwrap();
+    disk::write(sub.join("edited"), b"after staging").unwrap();
+    disk::remove_file(sub.join("removed")).unwrap();
+    disk::write(sub.join("added"), b"new").unwrap();
+
+    let result = files.publish_transfer(prepared).unwrap().finish().unwrap();
+    assert_eq!(
+        result.changed_paths,
+        [
+            "tree/sub",
+            "tree/sub/added",
+            "tree/sub/edited",
+            "tree/sub/removed"
+        ]
+    );
+    let copied = root.path().join("copy/sub");
+    assert_eq!(disk::read(copied.join("edited")).unwrap(), b"before");
+    assert_eq!(disk::read(copied.join("removed")).unwrap(), b"old");
+    assert!(!copied.join("added").exists());
+}
+
+#[test]
+fn copy_still_rejects_a_changed_destination_after_staging() {
+    let root = tempfile::tempdir().unwrap();
+    disk::write(root.path().join("file"), b"source").unwrap();
+    disk::write(root.path().join("copy"), b"original target").unwrap();
+    let files = Files::new(root.path()).unwrap();
+    let prepared = files
+        .prepare_transfer(
+            TransferMode::Copy,
+            "file",
+            "copy",
+            Some(ConflictPolicy::Overwrite),
+            None,
+        )
+        .unwrap();
+    disk::write(root.path().join("file"), b"changed source").unwrap();
+    disk::write(root.path().join("copy"), b"changed target").unwrap();
+
+    assert_eq!(
+        files.publish_transfer(prepared).err().unwrap().0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        disk::read(root.path().join("copy")).unwrap(),
+        b"changed target"
+    );
+    assert_eq!(disk::read_dir(root.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn staged_copy_refuses_a_source_parent_replaced_before_publication() {
+    let root = tempfile::tempdir().unwrap();
+    disk::create_dir(root.path().join("source")).unwrap();
+    disk::write(root.path().join("source/file"), b"original").unwrap();
+    let files = Files::new(root.path()).unwrap();
+    let prepared = files
+        .prepare_transfer(TransferMode::Copy, "source/file", "copy", None, None)
+        .unwrap();
+    disk::rename(root.path().join("source"), root.path().join("old-source")).unwrap();
+    disk::create_dir(root.path().join("source")).unwrap();
+    disk::write(root.path().join("source/file"), b"replacement").unwrap();
+
+    assert_eq!(
+        files.publish_transfer(prepared).err().unwrap().0,
+        StatusCode::CONFLICT
+    );
+    assert!(!root.path().join("copy").exists());
+    assert_eq!(
+        disk::read(root.path().join("old-source/file")).unwrap(),
+        b"original"
+    );
+    assert_eq!(
+        disk::read(root.path().join("source/file")).unwrap(),
+        b"replacement"
+    );
+}
+
 fn volumes() -> Option<(TempDir, TempDir)> {
     let from = tempfile::tempdir_in("/tmp").unwrap();
     let Ok(to) = tempfile::tempdir_in("/dev/shm") else {

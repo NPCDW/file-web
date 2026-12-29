@@ -88,12 +88,13 @@ test('a click or small pointer movement does not start selection or suppress the
   assert.equal(f.click().defaultPrevented, false)
 })
 
-test('entering selection mode happens once at the drag threshold and again for the next gesture', t => {
+test('the drag-start callback runs once per gesture at the movement threshold', t => {
   const f = fixture(t)
   f.down(0, 0)
   assert.equal(f.starts(), 0)
   f.move(3, 4)
   assert.equal(f.starts(), 1)
+  assert.deepEqual(f.selected(), [])
   f.move(95, 55)
   assert.equal(f.starts(), 1)
   assert.deepEqual(f.selected(), ['alpha.txt'])

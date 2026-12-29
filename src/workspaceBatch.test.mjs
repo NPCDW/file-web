@@ -75,3 +75,22 @@ test('invalidating the session while a request is pending prevents any later req
   assert.equal((await result).stop, 'inactive')
   assert.deepEqual(called, ['origin/first'])
 })
+
+test('weighted copy progress reports committed items and leaves a failed directory uncounted', async () => {
+  const progress = []
+  const result = await runBatch(entries.slice(0, 2), {
+    active: () => true,
+    progress: update => progress.push(update),
+    weight: item => item.name === 'first' ? 4 : 3,
+    execute: async item => {
+      if (item.name === 'second') throw new Error('copy failed')
+      return { path: 'backup/' + item.name, itemCount: 4 }
+    },
+  })
+  assert.deepEqual(progress, [
+    { name: 'first', done: 0, total: 7, copied: 0 },
+    { name: 'second', done: 4, total: 7, copied: 4 },
+  ])
+  assert.equal(result.outcomes[0].itemCount, 4)
+  assert.equal(result.outcomes[1].state, 'failed')
+})

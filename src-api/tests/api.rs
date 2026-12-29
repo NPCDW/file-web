@@ -203,9 +203,13 @@ async fn archive_downloads_extract_relative_paths_and_empty_directories() {
             format,
         )
         .await;
-        assert_eq!(
-            archive_outcome(&fixture, &cookie, &uri).await,
-            json!({"state":"ready", "filename":format!("archive.{format}")})
+        let ready = archive_outcome(&fixture, &cookie, &uri).await;
+        assert_eq!(ready["state"], "ready");
+        assert_eq!(ready["filename"], format!("archive.{format}"));
+        assert!(
+            ready["expiresAt"]
+                .as_u64()
+                .is_some_and(|expires| expires > 0)
         );
         let download_uri = format!("{uri}/download");
         let head = fixture
@@ -350,9 +354,13 @@ async fn archive_downloads_keep_selected_directory_or_common_parent_as_top_level
     for format in ["zip", "tar.gz"] {
         for (paths, stem, expected) in cases {
             let uri = start_archive(&fixture, &cookie, paths, format).await;
-            assert_eq!(
-                archive_outcome(&fixture, &cookie, &uri).await,
-                json!({"state":"ready", "filename":format!("{stem}.{format}")})
+            let ready = archive_outcome(&fixture, &cookie, &uri).await;
+            assert_eq!(ready["state"], "ready");
+            assert_eq!(ready["filename"], format!("{stem}.{format}"));
+            assert!(
+                ready["expiresAt"]
+                    .as_u64()
+                    .is_some_and(|expires| expires > 0)
             );
             let response = fixture
                 .session_call(&cookie, "GET", &format!("{uri}/download"), None)
@@ -683,10 +691,13 @@ async fn create_save_copy_move_and_delete_without_overwriting() {
             .status(),
         StatusCode::CONFLICT
     );
-    assert_eq!(
-        transfer("/api/copy", "documents", "backup").await.status(),
-        StatusCode::CREATED
-    );
+    let copy = transfer("/api/copy", "documents", "backup").await;
+    assert_eq!(copy.status(), StatusCode::CREATED);
+    let copy = json_body(copy).await;
+    assert_eq!(copy["path"], "backup");
+    assert_eq!(copy["kind"], "directory");
+    assert_eq!(copy["itemCount"], 2);
+    assert_eq!(copy["changedPaths"], json!([]));
     assert_eq!(
         transfer(
             "/api/move",
@@ -724,6 +735,162 @@ async fn create_save_copy_move_and_delete_without_overwriting() {
             .map(|item| item["name"].as_str().unwrap())
             .collect::<Vec<_>>(),
         ["backup", "renamed.md"]
+    );
+}
+
+#[tokio::test]
+async fn cursor_listing_is_stable_bounded_and_scoped_to_the_session_and_query() {
+    let fixture = Fixture::new();
+    for index in 0..7 {
+        fixture.fixture(&format!("file-{index}.txt"), "text\n");
+    }
+    fs::create_dir(fixture.root.path().join("directory")).unwrap();
+    let cookie = fixture.login_cookie().await;
+    let first = json_body(
+        fixture
+            .session_call(&cookie, "GET", "/api/list?limit=3", None)
+            .await,
+    )
+    .await;
+    assert_eq!(first["total"], 8);
+    let cursor = first["nextCursor"].as_str().unwrap();
+    let cursor_query = format!("/api/list?limit=3&cursor={cursor}");
+    let second = json_body(
+        fixture
+            .session_call(&cookie, "GET", &cursor_query, None)
+            .await,
+    )
+    .await;
+    assert_eq!(second["entries"][0]["name"], "file-2.txt");
+    assert_eq!(second["entries"][1]["name"], "file-3.txt");
+    assert_eq!(
+        fixture.call("GET", &cursor_query, None).await.status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        fixture
+            .session_call(
+                &cookie,
+                "GET",
+                "/api/list?limit=3&sort=size&cursor=bogus",
+                None
+            )
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        fixture
+            .session_call(
+                &cookie,
+                "GET",
+                &format!("/api/list?limit=3&filter=file&cursor={cursor}"),
+                None
+            )
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        fixture
+            .session_call(&cookie, "GET", "/api/list?limit=0", None)
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        fixture
+            .session_call(&cookie, "GET", "/api/list?limit=201", None)
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn list_cursors_reject_directory_replacement_and_directory_picker_filters_files_server_side()
+{
+    let fixture = Fixture::new();
+    for index in 0..4 {
+        fixture.fixture(&format!("item-{index}.txt"), "text\n");
+    }
+    fs::create_dir(fixture.root.path().join("folder")).unwrap();
+    let cookie = fixture.login_cookie().await;
+    let directories = json_body(
+        fixture
+            .session_call(
+                &cookie,
+                "GET",
+                "/api/list?limit=2&directoriesOnly=true",
+                None,
+            )
+            .await,
+    )
+    .await;
+    assert_eq!(directories["total"], 1);
+    assert_eq!(directories["entries"][0]["name"], "folder");
+
+    let first = json_body(
+        fixture
+            .session_call(&cookie, "GET", "/api/list?limit=2", None)
+            .await,
+    )
+    .await;
+    let cursor = first["nextCursor"].as_str().unwrap();
+    fs::rename(
+        fixture.root.path().join("folder"),
+        fixture.root.path().join("moved-folder"),
+    )
+    .unwrap();
+    let response = fixture
+        .session_call(
+            &cookie,
+            "GET",
+            &format!("/api/list?limit=2&cursor={cursor}"),
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn saving_a_hard_linked_text_file_updates_every_link_without_replacing_its_inode() {
+    let fixture = Fixture::new();
+    fixture.fixture("shared.txt", "before\n");
+    fs::hard_link(
+        fixture.root.path().join("shared.txt"),
+        fixture.root.path().join("alias.txt"),
+    )
+    .unwrap();
+    let original_inode = fs::metadata(fixture.root.path().join("shared.txt"))
+        .unwrap()
+        .ino();
+    let opened = json_body(fixture.call("GET", "/api/text?path=shared.txt", None).await).await;
+    let saved = fixture
+        .call(
+            "PUT",
+            "/api/text",
+            Some(json!({
+                "path":"shared.txt",
+                "text":"after\n",
+                "version":opened["version"]
+            })),
+        )
+        .await;
+    assert_eq!(saved.status(), StatusCode::OK);
+    assert_eq!(
+        fs::read(fixture.root.path().join("shared.txt")).unwrap(),
+        b"after\n"
+    );
+    assert_eq!(
+        fs::read(fixture.root.path().join("alias.txt")).unwrap(),
+        b"after\n"
+    );
+    assert_eq!(
+        fs::metadata(fixture.root.path().join("shared.txt"))
+            .unwrap()
+            .ino(),
+        original_inode
     );
 }
 
@@ -765,6 +932,28 @@ async fn transfer_check_is_authenticated_read_only_and_classifies_actual_entries
     )
     .await;
     let cookie = fixture.login_cookie().await;
+    fs::create_dir(root.join("tree")).unwrap();
+    fs::write(root.join("tree/one.txt"), "one").unwrap();
+    fs::create_dir(root.join("tree/nested")).unwrap();
+    fs::write(root.join("tree/nested/two.txt"), "two").unwrap();
+    let counted = fixture
+        .session_call(
+            &cookie,
+            "POST",
+            url,
+            Some(json!({
+                "mode": "copy",
+                "source": "tree",
+                "destination": "free-tree",
+                "includeCount": true
+            })),
+        )
+        .await;
+    assert_eq!(counted.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(counted).await,
+        json!({"conflict": null, "itemCount": 4})
+    );
     for response in [
         fixture
             .session_call(&cookie, "POST", url, Some(request_body))
@@ -844,7 +1033,7 @@ async fn transfer_check_is_authenticated_read_only_and_classifies_actual_entries
     assert_eq!(fs::read(root.join("source.txt")).unwrap(), b"source");
     assert_eq!(fs::read(root.join("target.txt")).unwrap(), b"target");
     assert_eq!(fs::read_dir(root.join("left")).unwrap().count(), 0);
-    assert_eq!(fs::read_dir(root).unwrap().count(), 8);
+    assert_eq!(fs::read_dir(root).unwrap().count(), 9);
 }
 
 #[tokio::test]
@@ -1608,7 +1797,31 @@ async fn text_capabilities_and_media_ranges() {
     assert_eq!(part.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(part.headers()[header::CONTENT_RANGE], "bytes 3-5/10");
     assert_eq!(part.headers()[header::CONTENT_TYPE], "video/mp4");
+    let etag = part.headers()[header::ETAG].clone();
     assert_eq!(to_bytes(part.into_body(), 1024).await.unwrap(), "345");
+    let matching = fixture
+        .send(
+            request("GET", "/api/media?path=video.mp4")
+                .header(header::RANGE, "bytes=3-5")
+                .header(header::IF_RANGE, etag)
+                .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(matching.status(), StatusCode::PARTIAL_CONTENT);
+    let stale = fixture
+        .send(
+            request("GET", "/api/media?path=video.mp4")
+                .header(header::RANGE, "bytes=3-5")
+                .header(header::IF_RANGE, "\"stale-version\"")
+                .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(stale.status(), StatusCode::OK);
+    assert_eq!(stale.headers()[header::CONTENT_LENGTH], "10");
     assert_eq!(
         to_bytes(ranged("bytes=-2").await.into_body(), 1024)
             .await

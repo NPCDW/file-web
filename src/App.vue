@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, defineComponent, h, nextTick, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, defineComponent, h, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   AlertCircle, ArrowDown, ArrowRight, ArrowUp, ArrowUpDown, Check, ChevronDown, ChevronRight, Copy, Download,
   Eye, EyeOff, FileArchive, FilePlus2, Folder, FolderOpen, FolderPlus, FolderUp, HardDrive, Info, KeyRound, LayoutGrid, List,
-  ListTree, LoaderCircle, LockKeyhole, LogOut, Pencil, RefreshCw, Save, Search, Settings, ShieldCheck, Trash2, Upload, X,
+  LoaderCircle, LockKeyhole, LogOut, Pencil, RefreshCw, Save, Search, Settings, ShieldCheck, Trash2, Upload, X,
 } from 'lucide-vue-next'
 import { pathUrl } from './api'
 import type { Entry } from './api'
@@ -14,6 +14,7 @@ import { useEntryDrag } from './useEntryDrag'
 import { useLayout } from './useLayout'
 import { useMarqueeSelection } from './useMarqueeSelection'
 import { useTheme } from './useTheme'
+import { useVirtualList } from './useVirtualList'
 import { archiveSelectionLimit, operationLabel, useWorkspace } from './useWorkspace'
 import type { Operation, SortKey } from './useWorkspace'
 import { batchLabels, batchSummary } from './workspaceBatch'
@@ -33,12 +34,13 @@ const { preference: themePreference, dark } = useTheme()
 const {
   session, token, loginBusy, loginError, loginNotice, logoutBusy, path, entries, storage, loading, listError, filter,
   settings, settingsLoading, settingsError, settingsSaving, loadSettings, updateSettings, addShortcut,
-  sort, crumbs, visibleEntries, directoryCount, dialog, dialogBusy, dirty, upload, uploadFailures, downloading, toast,
-  selectedEntries, selectedCount, allSelected, isSelected, toggleSelection, replaceSelection, selectVisible, clearSelection,
+  sort, crumbs, visibleEntries, dialog, dialogBusy, dirty, upload, uploadFailures, downloading, toast,
+  selectedEntries, selectedCount, allSelected, isSelected, toggleSelection, replaceSelection, clearSelection,
   startBatch, submitBatch, moveEntriesTo, submitTransfer, transferConflicts, pendingTransferConflicts, transferConflict, resolveTransferConflict, openTransferTarget,
   archiveTask, startArchive, submitArchive, archiveDownloadStarted, dismissArchive,
   connect, disconnect, load, navigate, changeSort, openEntry, openDetails, confirmOpen, mediaFailed, saveEditor, startOperation, submitOperation,
-  startDelete, confirmDelete, closeDialog, startUpload, submitUpload, download,
+  startDelete, confirmDelete, closeDialog, startUpload, submitUpload, download, totalEntries, nextCursor, loadingMore, loadMore, loadMoreError, setFilter,
+  selectAllResults: selectAllResultsAsync, selectingAll,
 } = useWorkspace()
 
 const { layout: activeLayout, setLayout } = useLayout(() => settings.value?.preferences.layout)
@@ -51,11 +53,15 @@ const batchCloseButton = ref<HTMLButtonElement>()
 const conflictHeading = ref<HTMLElement>()
 const mainContent = ref<HTMLElement>()
 const showSettings = ref(false)
-const batchMode = ref(false)
+const batchMode = computed(() => selectedCount.value > 0)
 const fileEntries = ref<HTMLElement>()
+const loadMoreMarker = ref<HTMLElement>()
+const { entries: windowEntries, start: windowStart, topSpacer, bottomSpacer, styles: virtualStyles, pathsInRect, onKeydown: onEntryKey } = useVirtualList(
+  fileEntries, () => visibleEntries.value, () => activeLayout.value ?? 'list', loadMore,
+)
 const { rectangle: selectionRectangle, start: startMarquee, click: marqueeClick, cancel: cancelMarquee } = useMarqueeSelection(
   fileEntries, () => !loading.value && !listError.value && !dialog.value,
-  () => selectedEntries.value.map(entry => entry.path), replaceSelection, () => setBatchMode(true),
+  () => selectedEntries.value.map(entry => entry.path), replaceSelection, () => dismissMenu(), pathsInRect,
 )
 const {
   targetPath: dropTarget, preview: dragPreview, dragging: entryDragging, canDrag,
@@ -67,13 +73,13 @@ const {
   () => path.value,
   () => { cancelMarquee(); dismissMenu() },
 )
-const archiveDisabled = computed(() => loading.value || archiveTask.value?.state === 'preparing')
+const archiveDisabled = computed(() => loading.value || archiveTask.value?.state === 'preparing' || archiveTask.value?.state === 'ready')
 const dialogFullscreen = ref(false)
 const openingUnknown = computed(() => dialog.value?.kind === 'editor' && dialog.value.asText && dialog.value.version === null)
 const fullscreenable = computed(() => dialog.value?.kind === 'preview' || (dialog.value?.kind === 'editor' && !openingUnknown.value))
 const preferences = computed(() => settings.value?.preferences)
 const layouts = [
-  { key: 'list', icon: List }, { key: 'compact', icon: ListTree }, { key: 'grid', icon: LayoutGrid },
+  { key: 'list', icon: List }, { key: 'grid', icon: LayoutGrid },
 ] as const
 const isPreviewable = (entry: Entry) => canPreview(entry, preferences.value?.maxBytes)
 const isEditable = (entry: Entry) => canEdit(entry, preferences.value?.maxBytes)
@@ -106,6 +112,14 @@ const dialogSubtitle = computed(() => {
   if (panel?.kind === 'archive' && !panel.entry) return `${panel.paths.length} 个所选项目`
   if (panel?.kind === 'upload') return `上传到 /${path.value}`
   return dialogEntry.value?.name
+})
+const batchProgress = computed(() => {
+  const panel = dialog.value
+  if (panel?.kind !== 'batch' && panel?.kind !== 'transfer') return
+  if (!panel.progress) return
+  const { name, done, total, copied } = panel.progress
+  const copying = panel.kind === 'transfer' && panel.mode === 'copy'
+  return { name, total, count: copying ? copied ?? done : done, label: copying ? '已复制' : '已处理' }
 })
 const archiveFormatLabels = { zip: 'ZIP', 'tar.gz': 'TAR.GZ' }
 const outcomeLabels = { succeeded: '成功', failed: '失败', unknown: '结果不明', skipped: '未执行' }
@@ -147,7 +161,7 @@ function onWorkspaceClick(event: MouseEvent) {
   const target = event.target as Element | null
   if (batchMode.value && !dialog.value && !event.defaultPrevented
     && target && !target.closest('[data-entry-path], button, a, input, select, textarea, label, dialog, [role="button"]')) {
-    setBatchMode(false)
+    clearSelection()
   }
 }
 function onWorkspaceKey(event: KeyboardEvent) {
@@ -160,15 +174,9 @@ function dialogShortcut(event: KeyboardEvent) {
     void saveEditor()
   }
 }
-function setBatchMode(enabled: boolean) {
-  dismissMenu()
-  batchMode.value = enabled
-  if (!enabled) clearSelection()
-}
 function selectEntry(event: MouseEvent, entry: Entry) {
   if (loading.value || listError.value) return
-  if (event.ctrlKey || event.metaKey) setBatchMode(true)
-  if (batchMode.value) toggleSelection(entry.path, !isSelected(entry.path))
+  if (batchMode.value || event.ctrlKey || event.metaKey) toggleSelection(entry.path, !isSelected(entry.path))
 }
 function activateEntry(event: MouseEvent, entry: Entry) {
   dismissMenu()
@@ -182,6 +190,27 @@ function selectSort(event: Event) {
   const key = (event.target as HTMLSelectElement).value as SortKey
   if (key !== sort.value.key) changeSort(key)
 }
+function updateFilter(event: Event) {
+  setFilter((event.target as HTMLInputElement).value)
+}
+function selectAllResults() {
+  void selectAllResultsAsync(!allSelected.value)
+}
+function checkLoadMore() {
+  const marker = loadMoreMarker.value
+  if (!marker || loading.value || loadingMore.value || loadMoreError.value || !nextCursor.value || listError.value) return
+  if (marker.getBoundingClientRect().top < window.innerHeight + 500) void loadMore()
+}
+watch([loadMoreMarker, loading, nextCursor, loadingMore], checkLoadMore, { flush: 'post' })
+onMounted(() => {
+  window.addEventListener('scroll', checkLoadMore, { passive: true })
+  window.addEventListener('resize', checkLoadMore, { passive: true })
+  checkLoadMore()
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('scroll', checkLoadMore)
+  window.removeEventListener('resize', checkLoadMore)
+})
 async function switchPage(settings: boolean) {
   showSettings.value = settings
   await nextTick()
@@ -209,9 +238,17 @@ function detailLimit(entry: Entry) {
   return entry.preview === 'audio' || entry.preview === 'video' || entry.preview === 'image'
     ? maxBytes ?? Infinity : textLimit(maxBytes)
 }
-watch([visibleEntries, activeLayout], () => { cancelMarquee(); cancelEntryDrag() }, { flush: 'sync' })
+watch([loading, activeLayout], () => { cancelMarquee(); cancelEntryDrag() }, { flush: 'sync' })
+watch([path, filter, sort], () => {
+  const top = fileEntries.value?.getBoundingClientRect().top
+  if (top !== undefined && top < 0) window.scrollBy({ top: top - 120, behavior: 'instant' })
+}, { flush: 'sync' })
+watch(windowEntries, items => {
+  const current = menu.value
+  if (current?.kind === 'entry' && !items.some(entry => entry.path === current.path)) dismissMenu()
+})
 watch([path, filter, session], () => dismissMenu())
-watch([path, session, showSettings], () => setBatchMode(false))
+watch(showSettings, clearSelection)
 watch(fullscreenable, value => { if (!value) dialogFullscreen.value = false })
 watch(session, async value => {
   showToken.value = false
@@ -325,7 +362,7 @@ watch(() => {
       <WorkspaceNavigation v-if="showSettings" show-settings :logout-busy="logoutBusy" @settings="switchPage" @logout="disconnect" />
 
       <main id="main-content" ref="mainContent" class="content" tabindex="-1">
-        <WorkspaceSettings v-if="showSettings" v-model:theme="themePreference" :path="path" :settings="settings" :saving="settingsSaving" :update-settings="updateSettings" :add-shortcut="addShortcut" />
+        <WorkspaceSettings v-if="showSettings" v-model:theme="themePreference" :path="path" :settings="settings" :storage="storage" :saving="settingsSaving" :update-settings="updateSettings" :add-shortcut="addShortcut" />
         <template v-else>
         <section class="page-intro" aria-labelledby="page-title">
           <div class="intro-text">
@@ -353,12 +390,12 @@ watch(() => {
         </div>
 
         <WorkspaceNavigation
-          class="file-topbar" :crumbs="crumbs" :path="path" :drop-target="dropTarget" :logout-busy="logoutBusy"
+          class="file-topbar" :crumbs="crumbs" :path="path" :shortcuts="preferences.shortcuts" :drop-target="dropTarget" :logout-busy="logoutBusy"
           @browse="load" @navigate="navigate" @settings="switchPage" @logout="disconnect"
         />
         <section class="file-panel" aria-labelledby="list-title" :aria-busy="loading">
           <header class="list-toolbar">
-            <div class="list-label"><div class="list-symbol"><List :size="19" /></div><h2 id="list-title">文件列表</h2><span class="count">{{ entries.length }} 项</span></div>
+            <div class="list-label"><div class="list-symbol"><List :size="19" /></div><h2 id="list-title">文件列表</h2><span class="count">{{ totalEntries }} 项</span></div>
             <div class="list-tools">
               <template v-if="!batchMode">
                 <button type="button" class="button button-white toolbar-action" :disabled="Boolean(listError)" @click="runAction(() => startOperation('new-folder'))"><FolderPlus :size="17" />新建文件夹</button>
@@ -373,9 +410,9 @@ watch(() => {
                   <button type="button" @click="runAction(() => startUpload('folder'))"><FolderUp :size="17" />上传文件夹</button>
                 </div>
               </div>
-              <label v-if="!batchMode" class="search-box"><Search :size="17" aria-hidden="true" /><input v-model="filter" type="search" placeholder="搜索当前目录" aria-label="搜索当前目录" /></label>
+              <label v-if="!batchMode" class="search-box"><Search :size="17" aria-hidden="true" /><input :value="filter" type="search" placeholder="搜索当前目录" aria-label="搜索当前目录" @input="updateFilter" /></label>
               <div v-if="batchMode" id="batch-operations" class="selection-actions" role="group" aria-label="批量操作">
-                <button type="button" class="button button-white select-visible" :aria-pressed="allSelected" :disabled="loading || Boolean(listError) || !visibleEntries.length" @click="selectVisible(!allSelected)">{{ allSelected ? '取消全选' : '全选当前结果' }}</button>
+                <button type="button" class="button button-white select-visible" :aria-pressed="allSelected" :disabled="loading || selectingAll || Boolean(listError) || !visibleEntries.length" @click="selectAllResults">{{ selectingAll ? '正在读取全部结果…' : allSelected ? '取消全选' : '全选当前结果' }}</button>
                 <span class="selection-count" role="status">已选 {{ selectedCount }} 项</span>
                 <button type="button" class="button button-white" :disabled="loading || !selectedCount" @click="startBatch('move')"><ArrowRight :size="16" />移动</button>
                 <button type="button" class="button button-white" :disabled="loading || !selectedCount" @click="startBatch('copy')"><Copy :size="15" />复制</button>
@@ -401,20 +438,20 @@ watch(() => {
             <div class="state-actions"><button v-if="path" type="button" class="button button-white" @click="load(parentPath(path))">返回上级</button><button type="button" class="button button-soft" @click="load()"><RefreshCw :size="16" />重试</button></div>
           </div>
           <div v-else-if="loading && !entries.length" class="list-state" role="status"><LoaderCircle :size="26" class="spin state-loader" /><p>正在读取目录…</p></div>
-          <div v-else-if="!visibleEntries.length" class="list-state">
+          <div v-else-if="!visibleEntries.length && !nextCursor" class="list-state">
             <span class="state-icon"><Search v-if="filter.trim()" :size="30" /><FolderOpen v-else :size="33" :stroke-width="1.65" /></span>
             <h3>{{ filter.trim() ? '没有匹配的项目' : '这个目录还是空的' }}</h3>
             <p>{{ filter.trim() ? '请换一个名称搜索，或清除当前筛选。' : '上传你已有的文件，或新建文件夹、文件开始整理。' }}</p>
             <div class="state-actions">
-              <button v-if="filter.trim()" type="button" class="button button-soft" @click="filter = ''">清除筛选</button>
+              <button v-if="filter.trim()" type="button" class="button button-soft" @click="setFilter('')">清除筛选</button>
               <template v-else>
                 <button type="button" class="button button-soft" @click="startOperation('new-folder')"><FolderPlus :size="17" />新建文件夹</button>
                 <button type="button" class="button button-soft" @click="startOperation('new-file')"><FilePlus2 :size="17" />新建文件</button>
               </template>
             </div>
           </div>
-          <div v-else ref="fileEntries" class="file-entries" :class="{ 'batch-mode': batchMode }" @pointerdown="startMarquee" @click.capture="marqueeClick" @dragstart.prevent>
-            <table v-if="activeLayout === 'list'" class="file-table">
+          <div v-else ref="fileEntries" class="file-entries" tabindex="-1" :style="virtualStyles" @keydown="onEntryKey" :class="{ 'batch-mode': batchMode }" @pointerdown="startMarquee" @click.capture="marqueeClick" @dragstart.prevent>
+            <table v-if="activeLayout === 'list'" class="file-table" :aria-rowcount="totalEntries + 1">
               <colgroup><col class="col-name" /><col class="col-type" /><col class="col-size" /><col class="col-date" /><col v-if="!batchMode" class="col-action" /></colgroup>
               <thead><tr>
                 <th v-for="column in columns" :key="column.key" :class="'cell-' + column.key" scope="col" :aria-sort="sortDirection(column.key)">
@@ -423,27 +460,32 @@ watch(() => {
                 <th v-if="!batchMode" class="cell-action" scope="col">操作</th>
               </tr></thead>
               <tbody>
-                <tr v-for="entry in visibleEntries" :key="entry.path" :data-entry-path="entry.path" :class="{ 'entry-selected': batchMode && isSelected(entry.path), 'entry-drop-target': dropTarget === entry.path }" @click="selectEntry($event, entry)">
+                <tr v-if="topSpacer" class="virtual-spacer" aria-hidden="true"><td :colspan="batchMode ? 4 : 5" :style="{ height: topSpacer + 'px' }"></td></tr>
+                <tr v-for="(entry, index) in windowEntries" :key="entry.path" :data-entry-path="entry.path" :data-entry-index="windowStart + index" :aria-rowindex="windowStart + index + 2" :class="{ 'entry-selected': batchMode && isSelected(entry.path), 'entry-drop-target': dropTarget === entry.path }" @click="selectEntry($event, entry)">
                   <td class="cell-name"><button type="button" class="entry-name" :data-entry-draggable="canDrag(entry) ? 'true' : undefined" :title="entry.name" :aria-pressed="batchMode ? isSelected(entry.path) : undefined" @pointerdown="startEntryDrag($event, entry)" @click.stop="activateEntry($event, entry)"><FileIcon :entry="entry" /><span>{{ entry.name }}<small class="mobile-file-meta" aria-hidden="true">{{ typeLabel(entry) }}</small></span></button></td>
                   <td class="cell-type">{{ typeLabel(entry) }}</td>
                   <td class="cell-size">{{ entry.kind === 'directory' ? '—' : formatSize(entry.size) }}</td>
                   <td class="cell-date">{{ formatDate(entry.modifiedAt) }}</td>
                   <td v-if="!batchMode" class="cell-action"><EntryActions v-bind="entryActions(entry)" /></td>
                 </tr>
+                <tr v-if="bottomSpacer" class="virtual-spacer" aria-hidden="true"><td :colspan="batchMode ? 4 : 5" :style="{ height: bottomSpacer + 'px' }"></td></tr>
               </tbody>
             </table>
-            <ul v-else class="entry-tiles" :class="`entry-tiles-${activeLayout}`" aria-label="文件列表">
-              <li v-for="entry in visibleEntries" :key="entry.path" :data-entry-path="entry.path" class="entry-tile" :class="{ 'entry-selected': batchMode && isSelected(entry.path), 'entry-drop-target': dropTarget === entry.path }" @click="selectEntry($event, entry)">
+            <ul v-else class="entry-tiles" aria-label="文件列表">
+              <li v-if="topSpacer" class="virtual-spacer" aria-hidden="true" :style="{ height: topSpacer + 'px' }"></li>
+              <li v-for="(entry, index) in windowEntries" :key="entry.path" :data-entry-path="entry.path" :data-entry-index="windowStart + index" :aria-posinset="windowStart + index + 1" :aria-setsize="totalEntries" class="entry-tile" :class="{ 'entry-selected': batchMode && isSelected(entry.path), 'entry-drop-target': dropTarget === entry.path }" @click="selectEntry($event, entry)">
                 <button type="button" class="entry-name" :data-entry-draggable="canDrag(entry) ? 'true' : undefined" :title="entry.name" :aria-pressed="batchMode ? isSelected(entry.path) : undefined" @pointerdown="startEntryDrag($event, entry)" @click.stop="activateEntry($event, entry)">
                   <FileIcon :entry="entry" />
                   <span>{{ entry.name }}<small>{{ typeLabel(entry) }}{{ entry.kind === 'file' ? ` · ${formatSize(entry.size)}` : '' }}</small></span>
                 </button>
                 <EntryActions v-if="!batchMode" v-bind="entryActions(entry)" />
               </li>
+              <li v-if="bottomSpacer" class="virtual-spacer" aria-hidden="true" :style="{ height: bottomSpacer + 'px' }"></li>
             </ul>
             <div v-if="selectionRectangle" class="selection-rectangle" aria-hidden="true" :style="{ left: `${selectionRectangle.left}px`, top: `${selectionRectangle.top}px`, width: `${selectionRectangle.width}px`, height: `${selectionRectangle.height}px` }"></div>
           </div>
-          <footer class="list-footer"><span>{{ filter.trim() ? `显示 ${visibleEntries.length} / ${entries.length} 项` : `共 ${entries.length} 项 · ${directoryCount} 个文件夹` }}</span><span v-if="loading && entries.length" role="status">正在刷新…</span></footer>
+          <div v-if="nextCursor" ref="loadMoreMarker" class="load-more-marker"><button type="button" class="button button-white" :disabled="loadingMore" @click="loadMoreError === 'expired' ? load() : loadMore()">{{ loadingMore ? '正在读取…' : loadMoreError === 'expired' ? '刷新目录' : loadMoreError ? '重试加载更多' : `加载更多（已加载 ${entries.length} / ${totalEntries} 项）` }}</button></div>
+          <footer class="list-footer"><span>{{ filter.trim() ? `匹配 ${totalEntries} 项` : `共 ${totalEntries} 项` }}<span v-if="nextCursor"> · 已加载 {{ entries.length }} 项</span></span><span v-if="loading && entries.length" role="status">正在刷新…</span></footer>
         </section>
         </template>
       </main>
@@ -515,14 +557,24 @@ watch(() => {
             <li v-for="item in dialog.outcomes" :key="item.path">
               <span class="transfer-path"><code>{{ item.path }}</code><template v-if="item.state === 'succeeded' && item.destination"> → <code>/{{ item.destination }}</code></template></span>
               <span :class="`batch-${item.state}`">{{ outcomeLabels[item.state] }}<template v-if="item.state === 'failed' || item.state === 'unknown'">：{{ item.error }}</template></span>
+              <div v-if="item.state === 'succeeded' && item.changedPaths?.length" class="copy-changes">
+                <p>复制期间检测到以下源路径有变更，副本内容可能与当前源文件不同。</p>
+                <ul aria-label="复制期间有变更的源路径">
+                  <li v-for="(changedPath, index) in item.changedPaths" :key="index"><code>/{{ changedPath }}</code></li>
+                </ul>
+              </div>
+              <span v-if="item.state === 'succeeded' && item.itemCount && item.itemCount > 1" class="copy-count">已复制 {{ item.itemCount }} 项</span>
             </li>
           </ul>
         </template>
-        <div v-else-if="dialog.pending" class="notice notice-info upload-notice batch-progress" role="status">
-          <LoaderCircle :size="17" class="spin" />
-          <span v-if="dialog.progress">正在处理 {{ dialog.progress.done + 1 }} / {{ dialog.progress.total }}：<strong>{{ dialog.progress.name }}</strong></span>
-          <span v-else>正在检查目标和同名项目…</span>
-          <progress :value="dialog.progress?.done" :max="dialog.progress?.total ?? dialog.entries.length" aria-label="操作进度" />
+        <div v-else-if="dialog.pending" class="notice notice-info batch-progress" role="status">
+          <div class="batch-progress-summary">
+            <LoaderCircle :size="17" class="spin" aria-hidden="true" />
+            <span v-if="batchProgress">{{ batchProgress.label }} {{ batchProgress.count }} / {{ batchProgress.total }} 项</span>
+            <span v-else>正在检查目标和同名项目…</span>
+            <progress :value="batchProgress?.count" :max="batchProgress?.total ?? dialog.entries.length" aria-label="操作进度" />
+          </div>
+          <p v-if="batchProgress" class="batch-progress-current" :title="batchProgress.name">正在处理：<strong>{{ batchProgress.name }}</strong></p>
         </div>
         <template v-else-if="dialog.kind === 'transfer' && transferConflict">
           <h3 ref="conflictHeading" tabindex="-1">名称冲突<template v-if="dialog.batch">（{{ transferConflicts.length - pendingTransferConflicts.length + 1 }} / {{ transferConflicts.length }}）</template></h3>

@@ -1,5 +1,6 @@
 use std::io::SeekFrom;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::body::{Body, HttpBody};
@@ -8,16 +9,16 @@ use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
-use axum::{Json, Router};
-use serde::Deserialize;
+use axum::{Extension, Json, Router};
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
 
 use crate::config::{SettingsPatch, SettingsView};
 use crate::error::{Error, Result};
 use crate::files::{
-    ConflictPolicy, Entry, Kind, Listing, MAX_TEXT, Preview, SavedText, Storage, Text,
-    TransferCheck, TransferMode,
+    ConflictPolicy, CopyProgress, CopyResult, Entry, Kind, ListQuery, Listing, MAX_TEXT, Preview,
+    SavedText, Storage, Text, TransferCheck, TransferMode,
 };
 use crate::{App, archives, auth};
 
@@ -37,6 +38,7 @@ pub(crate) fn router() -> Router<Arc<App>> {
         )
         .route("/create", post(create))
         .route("/transfer/check", post(check_transfer))
+        .route("/transfer/progress", get(copy_progress))
         .route("/move", post(move_entry))
         .route("/copy", post(copy))
         .route("/entry", delete(delete_entry))
@@ -94,21 +96,15 @@ async fn save_settings(
     ))
 }
 
-#[derive(Deserialize)]
-struct ListQuery {
-    #[serde(default)]
-    path: String,
-    #[serde(default)]
-    nearest: bool,
-}
-
 async fn list(
     State(app): State<Arc<App>>,
+    session: Option<Extension<auth::Session>>,
     query: std::result::Result<Query<ListQuery>, QueryRejection>,
 ) -> Result<Json<Listing>> {
-    let Query(ListQuery { path, nearest }) = query.map_err(|_| Error::bad_path())?;
+    let Query(query) = query.map_err(|_| Error::listing_query())?;
+    let owner = session.map(|Extension(session)| session.0);
     Ok(Json(
-        app.read(move |files| files.list(&path, nearest)).await?,
+        app.read(move |files| files.list_page(query, owner)).await?,
     ))
 }
 
@@ -184,6 +180,8 @@ struct CheckTransfer {
     mode: TransferMode,
     source: String,
     destination: String,
+    #[serde(default, rename = "includeCount")]
+    include_count: bool,
 }
 
 async fn check_transfer(
@@ -193,10 +191,42 @@ async fn check_transfer(
     let request = payload(body)?;
     Ok(Json(
         app.read(move |files| {
-            files.check_transfer(request.mode, &request.source, &request.destination)
+            files.check_transfer(
+                request.mode,
+                &request.source,
+                &request.destination,
+                request.include_count,
+            )
         })
         .await?,
     ))
+}
+
+#[derive(Deserialize)]
+struct CopyProgressQuery {
+    id: String,
+}
+
+#[derive(Serialize)]
+struct CopyProgressView {
+    copied: u64,
+    total: u64,
+}
+
+async fn copy_progress(
+    State(app): State<Arc<App>>,
+    query: std::result::Result<Query<CopyProgressQuery>, QueryRejection>,
+) -> Result<Json<CopyProgressView>> {
+    let Query(query) = query.map_err(|_| Error::bad_path())?;
+    let progress = app
+        .copy_progress
+        .lock()
+        .await
+        .get(&query.id)
+        .cloned()
+        .ok_or(Error(StatusCode::NOT_FOUND, "复制任务不存在"))?;
+    let (copied, total) = progress.snapshot();
+    Ok(Json(CopyProgressView { copied, total }))
 }
 
 #[derive(Deserialize)]
@@ -205,6 +235,8 @@ struct Transfer {
     destination: String,
     #[serde(default, deserialize_with = "present_policy")]
     conflict: Option<ConflictPolicy>,
+    #[serde(default, rename = "progressId")]
+    progress_id: Option<String>,
 }
 
 fn present_policy<'de, D: serde::Deserializer<'de>>(
@@ -217,30 +249,71 @@ fn present_policy<'de, D: serde::Deserializer<'de>>(
 
 async fn move_entry(State(app): State<Arc<App>>, body: JsonInput<Transfer>) -> Result<Json<Entry>> {
     let request = payload(body)?;
-    Ok(Json(
-        app.write(move |files| request.apply(files, TransferMode::Move))
-            .await?,
-    ))
+    let prepared = app
+        .clone()
+        .read(move |files| {
+            files.prepare_transfer(
+                TransferMode::Move,
+                &request.source,
+                &request.destination,
+                request.conflict,
+                None,
+            )
+        })
+        .await?;
+    let entry = app
+        .write(move |files| files.publish_transfer(prepared)?.finish())
+        .await?
+        .entry;
+    Ok(Json(entry))
 }
 
 async fn copy(
     State(app): State<Arc<App>>,
     body: JsonInput<Transfer>,
-) -> Result<(StatusCode, Json<Entry>)> {
+) -> Result<(StatusCode, Json<CopyResult>)> {
     let request = payload(body)?;
-    Ok((
-        StatusCode::CREATED,
-        Json(
-            app.write(move |files| request.apply(files, TransferMode::Copy))
-                .await?,
-        ),
-    ))
-}
-
-impl Transfer {
-    fn apply(self, files: &crate::files::Files, mode: TransferMode) -> Result<Entry> {
-        files.transfer(mode, &self.source, &self.destination, self.conflict)
+    let progress = request
+        .progress_id
+        .as_ref()
+        .map(|_| Arc::new(CopyProgress::new()));
+    if let (Some(id), Some(progress)) = (&request.progress_id, &progress) {
+        app.copy_progress
+            .lock()
+            .await
+            .insert(id.clone(), progress.clone());
     }
+    let progress_id = request.progress_id.clone();
+    let prepared = app
+        .clone()
+        .read(move |files| {
+            files.prepare_transfer(
+                TransferMode::Copy,
+                &request.source,
+                &request.destination,
+                request.conflict,
+                progress,
+            )
+        })
+        .await;
+    let prepared = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            if let Some(id) = progress_id {
+                app.copy_progress.lock().await.remove(&id);
+            }
+            return Err(error);
+        }
+    };
+    let result = app
+        .clone()
+        .write(move |files| files.publish_transfer(prepared)?.finish())
+        .await;
+    if let Some(id) = progress_id {
+        app.copy_progress.lock().await.remove(&id);
+    }
+    let result = result?;
+    Ok((StatusCode::CREATED, Json(result)))
 }
 
 async fn delete_entry(State(app): State<Arc<App>>, query: QueryInput) -> Result<StatusCode> {
@@ -265,6 +338,11 @@ async fn upload(
         .write(move |files| files.start_upload(&target))
         .await?;
     let mut file = tokio::fs::File::from_std(file);
+    let mut reservation = UploadReservation {
+        used: app.upload_staging_bytes.clone(),
+        limit: app.upload_staging_limit,
+        bytes: 0,
+    };
     tokio::time::timeout(Duration::from_secs(30 * 60), async {
         let mut written = 0_u64;
         loop {
@@ -275,6 +353,7 @@ async fn upload(
             };
             let frame = frame.map_err(|_| Error(StatusCode::BAD_REQUEST, "上传连接中断"))?;
             if let Ok(bytes) = frame.into_data() {
+                reservation.reserve(bytes.len() as u64)?;
                 written = written.saturating_add(bytes.len() as u64);
                 if written > limit {
                     return Err(upload_too_large());
@@ -294,6 +373,75 @@ async fn upload(
                 .await?,
         ),
     ))
+}
+
+struct UploadReservation {
+    used: Arc<AtomicU64>,
+    limit: u64,
+    bytes: u64,
+}
+
+impl UploadReservation {
+    fn reserve(&mut self, bytes: u64) -> Result<()> {
+        loop {
+            let current = self.used.load(Ordering::Acquire);
+            let Some(total) = current
+                .checked_add(bytes)
+                .filter(|total| *total <= self.limit)
+            else {
+                return Err(Error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "服务器上传暂存空间已满，请等待其他上传完成后重试",
+                ));
+            };
+            if self
+                .used
+                .compare_exchange(current, total, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break;
+            }
+        }
+        self.bytes += bytes;
+        Ok(())
+    }
+}
+
+impl Drop for UploadReservation {
+    fn drop(&mut self) {
+        self.used.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+#[cfg(test)]
+mod upload_quota_tests {
+    use super::*;
+
+    #[test]
+    fn upload_reservations_enforce_the_shared_staging_limit_and_release_on_drop() {
+        let used = Arc::new(AtomicU64::new(0));
+        let mut first = UploadReservation {
+            used: used.clone(),
+            limit: 10,
+            bytes: 0,
+        };
+        let mut second = UploadReservation {
+            used: used.clone(),
+            limit: 10,
+            bytes: 0,
+        };
+        first.reserve(7).unwrap();
+        assert_eq!(
+            second.reserve(4).unwrap_err().0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        second.reserve(3).unwrap();
+        assert_eq!(used.load(Ordering::Acquire), 10);
+        drop(first);
+        assert_eq!(used.load(Ordering::Acquire), 3);
+        drop(second);
+        assert_eq!(used.load(Ordering::Acquire), 0);
+    }
 }
 
 fn upload_too_large() -> Error {
@@ -376,22 +524,30 @@ async fn stream(
         return Err(Error::unsupported("此文件不支持媒体预览"));
     };
     let size = opened.size;
-    let (start, length, partial) = if let Some(value) = headers.get(header::RANGE) {
-        match value
-            .to_str()
-            .ok()
-            .and_then(|value| parse_range(value, size))
-        {
-            Some((start, end)) => (start, end - start + 1, true),
-            None => {
-                let mut response =
-                    Error(StatusCode::RANGE_NOT_SATISFIABLE, "文件字节范围无效").into_response();
-                response.headers_mut().insert(
-                    header::CONTENT_RANGE,
-                    header_value(&format!("bytes */{size}"))?,
-                );
-                return Ok(response);
+    let range_allowed = headers
+        .get(header::IF_RANGE)
+        .and_then(|value| value.to_str().ok())
+        .is_none_or(|value| value == format!("\"{}\"", opened.version));
+    let (start, length, partial) = if range_allowed {
+        if let Some(value) = headers.get(header::RANGE) {
+            match value
+                .to_str()
+                .ok()
+                .and_then(|value| parse_range(value, size))
+            {
+                Some((start, end)) => (start, end - start + 1, true),
+                None => {
+                    let mut response = Error(StatusCode::RANGE_NOT_SATISFIABLE, "文件字节范围无效")
+                        .into_response();
+                    response.headers_mut().insert(
+                        header::CONTENT_RANGE,
+                        header_value(&format!("bytes */{size}"))?,
+                    );
+                    return Ok(response);
+                }
             }
+        } else {
+            (0, size, false)
         }
     } else {
         (0, size, false)
@@ -412,6 +568,10 @@ async fn stream(
         .into_response();
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    headers.insert(
+        header::ETAG,
+        header_value(&format!("\"{}\"", opened.version))?,
+    );
     headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
     headers.insert(header::CONTENT_LENGTH, header_value(&length.to_string())?);
     if partial {

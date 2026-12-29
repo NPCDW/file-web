@@ -16,6 +16,10 @@
 | [`src-api/src/files.rs`](src-api/src/files.rs)、[`src-api/src/archives.rs`](src-api/src/archives.rs) | 管理根目录内的文件操作与类型识别；归档任务、暂存配额和清理。实际压缩输出见 `src-api/src/archives/output.rs`。 |
 | [`Dockerfile`](Dockerfile)、[`docker-compose.yml`](docker-compose.yml)、[Build 工作流](.github/workflows/build.yml) | 镜像构建和测试、容器运行配置、标签触发的 `linux/amd64` / `linux/arm64` 镜像发布。 |
 
+## 产品定位
+
+- 工作区面向大屏环境中的键盘和鼠标操作。不要增加专为触屏或小屏设备设计的交互、布局或适配。
+
 ## 跨端约定
 
 - **API 与会话：** 修改路由、状态码、错误结构或 JSON 字段时，一起核对 `src/api.ts`、Rust 路由与 API 测试。浏览器以同源 Cookie 保持会话；`/api` 的非安全 HTTP 方法一律要求 `X-File-Web: 1`，包括只读的 `POST /api/transfer/check`。普通 API 可使用 Bearer；归档任务必须使用同一个 Cookie 会话创建、查询和下载。不要把令牌写进 URL、浏览器存储或日志，也不要为方便本地开发而打开 CORS。

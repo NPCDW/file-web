@@ -12,8 +12,9 @@ export type Settings = StartupSettings & {
   preferences: Preferences
   overridden: StartupField[]
   pendingRestart: boolean
+  configError?: string
 }
-export type SettingsPatch = Partial<StartupSettings & { token: string; preferences: Partial<Preferences> }>
+export type SettingsPatch = Partial<StartupSettings & { token: string; preferences: Partial<Preferences> & { addShortcut?: string; removeShortcut?: string } }>
 
 export interface Entry {
   path: string
@@ -27,7 +28,14 @@ export interface Entry {
   editable: boolean
 }
 
-interface Listing { directory: Entry; entries: Entry[] }
+export interface ListingPage {
+  directory: Entry
+  entries: Entry[]
+  total: number
+  nextCursor: string | null
+}
+export type ListSort = 'name' | 'type' | 'size' | 'date'
+export type ListOptions = { cursor?: string; limit?: number; filter?: string; sort?: ListSort; descending?: boolean; directoriesOnly?: boolean }
 interface TextFile { text: string; version: string }
 export interface StorageCapacity { total: number; used: number; available: number }
 export interface StorageVolume extends StorageCapacity { path: string }
@@ -36,9 +44,10 @@ export interface StorageInfo extends StorageCapacity { volumes?: StorageVolume[]
 export type TransferMode = 'move' | 'copy'
 export type TransferConflict = 'file' | 'directory' | 'self' | 'other'
 export type TransferPolicy = 'overwrite' | 'rename'
+export type CopyResult = Entry & { itemCount: number; changedPaths: string[] }
 
 export type ArchiveFormat = 'zip' | 'tar.gz'
-export type ArchiveStatus = { state: 'preparing' } | { state: 'ready'; filename: string } | { state: 'failed'; error: string }
+export type ArchiveStatus = { state: 'preparing' } | { state: 'ready'; filename: string; expiresAt: number } | { state: 'failed'; error: string }
 
 export class ApiError extends Error {
   readonly status: number
@@ -113,18 +122,43 @@ export const api = {
   logout: () => request<void>('/api/logout', { method: 'POST' }),
   settings: () => request<Settings>('/api/settings'),
   patchSettings: (changes: SettingsPatch) => request<Settings>('/api/settings', json('PATCH', changes)),
-  list: (path: string, nearest = false, signal?: AbortSignal) => request<Listing>(pathUrl('list', path) + (nearest ? '&nearest=true' : ''), { signal }),
+  list: (path: string, nearest = false, signal?: AbortSignal, options?: ListOptions) => {
+    const query = new URLSearchParams({ path })
+    if (nearest) query.set('nearest', 'true')
+    if (options) {
+      query.set('limit', String(options.limit ?? 100))
+      if (options.cursor) query.set('cursor', options.cursor)
+      if (options.filter) query.set('filter', options.filter)
+      if (options.sort) query.set('sort', options.sort)
+      if (options.descending) query.set('descending', 'true')
+      if (options.directoriesOnly) query.set('directoriesOnly', 'true')
+    }
+    return request<ListingPage>('/api/list?' + query, { signal })
+  },
+  listDirectories: async (path: string, signal?: AbortSignal) => {
+    const first = await api.list(path, false, signal, { limit: 200, directoriesOnly: true })
+    const entries = [...first.entries]
+    let cursor = first.nextCursor
+    while (cursor) {
+      const page = await api.list(path, false, signal, { limit: 200, cursor, directoriesOnly: true })
+      entries.push(...page.entries)
+      cursor = page.nextCursor
+    }
+    return { directory: first.directory, entries }
+  },
+  listAll: (path: string, signal?: AbortSignal) => api.listDirectories(path, signal),
   info: (path: string) => request<Entry>(pathUrl('info', path)),
   storage: () => request<StorageInfo>('/api/storage'),
   text: (path: string, asText = false) => request<TextFile>(pathUrl('text', path) + (asText ? '&asText=true' : '')),
   save: (path: string, text: string, version: string, asText = false) => request<Entry & { version: string }>('/api/text', json('PUT', { path, text, version, asText })),
   create: (path: string, kind: 'file' | 'directory') => request<Entry>('/api/create', json('POST', { path, kind })),
-  checkTransfer: (mode: TransferMode, source: string, destination: string) => request<{ conflict: TransferConflict | null }>('/api/transfer/check', json('POST', { mode, source, destination })),
+  checkTransfer: (mode: TransferMode, source: string, destination: string) => request<{ conflict: TransferConflict | null; itemCount?: number }>('/api/transfer/check', json('POST', { mode, source, destination, includeCount: mode === 'copy' })),
   move: (source: string, destination: string, notifyUnauthorized = true, conflict?: TransferPolicy) => request<Entry>('/api/move', json('POST', { source, destination, conflict }), notifyUnauthorized),
-  copy: (source: string, destination: string, notifyUnauthorized = true, conflict?: TransferPolicy) => request<Entry>('/api/copy', json('POST', { source, destination, conflict }), notifyUnauthorized),
+  copy: (source: string, destination: string, notifyUnauthorized = true, conflict?: TransferPolicy, progressId?: string) => request<CopyResult>('/api/copy', json('POST', { source, destination, conflict, progressId }), notifyUnauthorized),
+  copyProgress: (id: string) => request<{ copied: number; total: number }>('/api/transfer/progress?id=' + encodeURIComponent(id)),
   remove: (path: string, notifyUnauthorized = true) => request<void>(pathUrl('entry', path), { method: 'DELETE' }, notifyUnauthorized),
   upload: (path: string, file: File) => request<Entry>(pathUrl('upload', path), { method: 'POST', body: file }),
-  createArchive: (paths: string[], format: ArchiveFormat, signal: AbortSignal) => request<{ id: string }>('/api/archives', { ...json('POST', { paths, format }), signal }),
+  createArchive: (paths: string[], format: ArchiveFormat, requestId: string, signal: AbortSignal) => request<{ id: string }>('/api/archives', { ...json('POST', { paths, format, requestId }), signal }),
   archiveStatus: (id: string, signal: AbortSignal) => request<ArchiveStatus>(archiveUrl(id), { signal }),
 }
 

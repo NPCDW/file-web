@@ -14,6 +14,10 @@ impl Error {
         Self(StatusCode::BAD_REQUEST, "无效的文件路径")
     }
 
+    pub fn listing_query() -> Self {
+        Self(StatusCode::BAD_REQUEST, "无效的目录列表查询或游标")
+    }
+
     pub fn conflict(message: &'static str) -> Self {
         Self(StatusCode::CONFLICT, message)
     }

@@ -1,17 +1,50 @@
 name: Build
 
 on:
+  pull_request:
+  workflow_dispatch:
   push:
-    tags: "*"
+    branches: [main]
+    tags: ["*"]
 
 env:
   CARGO_TERM_COLOR: always
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.23.0
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@1.90.0
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Test frontend
+        run: pnpm test
+      - name: Build frontend
+        run: pnpm build
+      - name: Check Rust formatting
+        run: cargo fmt --all --check --manifest-path src-api/Cargo.toml
+      - name: Test API
+        run: cargo test --locked --manifest-path src-api/Cargo.toml
+      - name: Check Docker Compose
+        run: docker compose -f docker-compose.yml config --quiet
   docker:
+    needs: test
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout

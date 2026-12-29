@@ -34,11 +34,11 @@ impl Files {
         // Resolve the pinned root's current location, including after a rename.
         let root_path = std::fs::read_link(format!("/proc/self/fd/{}", self.root.as_raw_fd()))
             .unwrap_or_default();
-        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        let mountinfo = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
         self.storage_for_mounts(&root_path, &mountinfo)
     }
 
-    fn storage_for_mounts(&self, root_path: &Path, mountinfo: &str) -> Result<Storage> {
+    fn storage_for_mounts(&self, root_path: &Path, mountinfo: impl AsRef<[u8]>) -> Result<Storage> {
         let capacity = storage_from_statvfs(&fs::fstatvfs(&self.root)?);
         let mut volumes = vec![StorageVolume {
             path: String::new(),
@@ -70,35 +70,44 @@ impl Files {
     }
 }
 
-fn mount_paths(root: &Path, mountinfo: &str) -> BTreeMap<String, fs::Dev> {
+fn mount_paths(root: &Path, mountinfo: impl AsRef<[u8]>) -> BTreeMap<String, fs::Dev> {
     if !root.is_absolute() {
         return BTreeMap::new();
     }
     mountinfo
-        .lines()
+        .as_ref()
+        .split(|byte| *byte == b'\n')
         .filter_map(|line| {
-            let (mount_fields, filesystem_fields) = line.split_once(" - ")?;
-            let mut fields = mount_fields.split_whitespace();
-            let (major, minor) = fields.nth(2)?.split_once(':')?;
-            // Decode backslashes last so literal escape-like names stay literal.
-            let mount = fields
-                .nth(1)?
+            let separator = line.windows(3).position(|window| window == b" - ")?;
+            let (mount_fields, filesystem_fields) = line.split_at(separator);
+            let filesystem_fields = &filesystem_fields[3..];
+            let fields: Vec<_> = mount_fields
+                .split(|byte| byte.is_ascii_whitespace())
+                .filter(|field| !field.is_empty())
+                .collect();
+            let device = *fields.get(2)?;
+            let colon = device.iter().position(|byte| *byte == b':')?;
+            let (major, minor) = device.split_at(colon);
+            let minor = &minor[1..];
+            let major = std::str::from_utf8(major).ok()?.parse().ok()?;
+            let minor = std::str::from_utf8(minor).ok()?.parse().ok()?;
+            let mount = std::str::from_utf8(fields.get(4)?)
+                .ok()?
                 .replace("\\040", " ")
                 .replace("\\011", "\t")
                 .replace("\\012", "\n")
                 .replace("\\134", "\\");
-            let mut filesystem_fields = filesystem_fields.split_whitespace();
-            filesystem_fields.next()?;
-            let source = filesystem_fields.next()?;
+            let filesystem_fields: Vec<_> = filesystem_fields
+                .split(|byte| byte.is_ascii_whitespace())
+                .filter(|field| !field.is_empty())
+                .collect();
+            let source = std::str::from_utf8(filesystem_fields.get(1)?).ok()?;
             if !is_physical_block_device(source) {
                 return None;
             }
             let path = Path::new(&mount).strip_prefix(root).ok()?.to_str()?;
             validate_path(path, false).ok()?;
-            Some((
-                path.to_owned(),
-                fs::makedev(major.parse().ok()?, minor.parse().ok()?),
-            ))
+            Some((path.to_owned(), fs::makedev(major, minor)))
         })
         .collect()
 }
@@ -228,6 +237,19 @@ malformed";
                 ("fuseblk".into(), fs::makedev(8, 17)),
                 ("raid".into(), fs::makedev(9, 0)),
             ])
+        );
+    }
+
+    #[test]
+    fn mount_paths_keep_valid_records_when_other_lines_are_non_utf8() {
+        let root = Path::new("/data");
+        let unicode_space = root.join("disk\u{2003}archive");
+        let valid = mount_line(&unicode_space, fs::makedev(8, 1));
+        let mut bytes = valid.into_bytes();
+        bytes.extend_from_slice(b"bad \xff mount line\n");
+        assert_eq!(
+            mount_paths(root, bytes),
+            BTreeMap::from([("disk\u{2003}archive".into(), fs::makedev(8, 1))])
         );
     }
 

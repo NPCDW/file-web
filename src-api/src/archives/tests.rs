@@ -12,6 +12,7 @@ fn request(path: &str, format: Format) -> Create {
     Create {
         paths: vec![path.into()],
         format,
+        request_id: None,
     }
 }
 

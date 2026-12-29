@@ -146,7 +146,7 @@ fn check_mount(fd: &OwnedFd, mount: u64) -> Result<()> {
     Ok(())
 }
 
-fn mount_id(fd: &OwnedFd) -> Result<u64> {
+pub(super) fn mount_id(fd: &OwnedFd) -> Result<u64> {
     let field = fs::StatxFlags::MNT_ID;
     if let Ok(stat) = fs::statx(
         fd,
@@ -195,7 +195,7 @@ fn same_link_version(a: &Stat, b: &Stat) -> bool {
     a.st_nlink == b.st_nlink && a.st_ctime == b.st_ctime && a.st_ctime_nsec == b.st_ctime_nsec
 }
 
-fn same_version(a: &Stat, b: &Stat) -> bool {
+pub(super) fn same_version(a: &Stat, b: &Stat) -> bool {
     same_data(a, b) && same_link_version(a, b)
 }
 

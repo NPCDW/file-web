@@ -64,6 +64,7 @@ test('folder drops read every directory batch and preserve paths, file contents 
   assert.equal(await files[101].text(), '说明内容')
   assert.equal(files[101].type, 'text/plain')
   assert.equal(files[101].lastModified, 123)
+  assert.deepEqual(files.directories, ['资料 空格', '资料 空格/子目录', '资料 空格/空目录'])
 
   const paths = []
   await uploadFolderContents('上传位置', files, {
@@ -73,7 +74,8 @@ test('folder drops read every directory batch and preserve paths, file contents 
     progress() {},
     failure(_path, reason) { assert.fail(reason.message) },
   })
-  assert.deepEqual(paths.slice(0, 3), ['上传位置/资料 空格', '上传位置/资料 空格/子目录', '上传位置/资料 空格/子目录/file-0.txt'])
+  assert.deepEqual(paths.slice(0, 2), ['上传位置/资料 空格', '上传位置/资料 空格/子目录'])
+  assert.equal(paths[3], '上传位置/资料 空格/子目录/file-0.txt')
   assert.equal(paths.at(-1), '上传位置/资料 空格/说明.txt')
 })
 
@@ -84,7 +86,18 @@ test('folder mode requires one top-level folder and supports a picker fallback w
   for (const drop of [transfer([]), transfer([null]), { items: [{ kind: 'file' }], files: [] }]) {
     await assert.rejects(readUploadDrop(drop, 'folder'), /点击上传框选择文件夹/)
   }
-  await assert.rejects(readUploadDrop(transfer([directoryEntry('空目录')]), 'folder'), /没有可上传的文件/)
+  const empty = await readUploadDrop(transfer([directoryEntry('空目录')]), 'folder')
+  assert.equal(empty.length, 0)
+  assert.deepEqual(empty.directories, ['空目录'])
+  const created = []
+  await uploadFolderContents('', empty, {
+    create: async path => { created.push(path) },
+    upload: async () => assert.fail('An empty directory has no files to upload'),
+    active: () => true,
+    progress() {},
+    failure(_path, reason) { assert.fail(reason.message) },
+  })
+  assert.deepEqual(created, ['空目录'])
 })
 
 test('folder traversal failures reject the entire selection before any upload can begin', async () => {

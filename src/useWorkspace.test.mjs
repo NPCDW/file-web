@@ -9,7 +9,7 @@ import { api, ApiError } from './api.ts'
 const workspaceUrl = new URL('./useWorkspace.ts', import.meta.url).href
 const hooks = registerHooks({
   resolve(specifier, context, nextResolve) {
-    return nextResolve(context.parentURL === workspaceUrl && /^\.\/[^/.]+$/.test(specifier)
+    return nextResolve(context.parentURL.startsWith(new URL('./', import.meta.url).href) && /^\.\/[^/.]+$/.test(specifier)
       ? `${specifier}.ts` : specifier, context)
   },
 })
@@ -40,7 +40,7 @@ const link = entry(`${from}/link`, 'symlink')
 const special = entry(`${from}/fifo`, 'other')
 const rows = [file, folder, extra, target, link, special]
 const destination = item => `${target.path}/${item.name}`
-const calls = method => api[method].mock.calls.map(call => call.arguments)
+const calls = method => api[method].mock.calls.map(call => method === 'list' ? call.arguments.slice(0, 2) : call.arguments)
 const selected = workspace => workspace.selectedEntries.value.map(item => item.path)
 
 async function settle(predicate) {
@@ -183,6 +183,40 @@ test('creation finishing after logout cannot reopen the editor', async t => {
   assert.deepEqual(calls('text'), [])
 })
 
+test('a completed upload does not supersede a pending typed navigation', async t => {
+  const workspace = await fixture(t)
+  const destination = '新目录'
+  const listing = Promise.withResolvers()
+  api.list.mock.mockImplementation(path => path === destination
+    ? listing.promise
+    : Promise.resolve({ directory: entry(path, 'directory'), entries: [] }))
+  api.upload.mock.mockImplementation(async path => entry(path))
+  const navigating = workspace.navigate('/新目录')
+  await nextTurn()
+  await workspace.uploadFiles([new File(['text'], 'upload.txt')])
+  assert.deepEqual(calls('list'), [[destination, true]])
+  listing.resolve({ directory: entry(destination, 'directory'), entries: [entry(destination + '/existing')] })
+  await navigating
+  assert.equal(workspace.path.value, destination)
+  assert.equal(workspace.entries.value[0].path, destination + '/existing')
+})
+
+test('starting another directory request aborts the previous list request', async t => {
+  const workspace = await fixture(t)
+  const pending = Promise.withResolvers()
+  api.list.mock.mockImplementation(path => path === 'slow'
+    ? pending.promise
+    : Promise.resolve({ directory: entry(path, 'directory'), entries: [entry(path + '/current')] }))
+  const firstLoad = workspace.load('slow', true)
+  const firstSignal = api.list.mock.calls[0].arguments[2]
+  await workspace.load('fast')
+  assert.equal(firstSignal.aborted, true)
+  pending.resolve({ directory: entry('slow', 'directory'), entries: [entry('slow/stale')] })
+  await firstLoad
+  assert.equal(workspace.path.value, 'fast')
+  assert.equal(workspace.entries.value[0].path, 'fast/current')
+})
+
 for (const mode of ['file', 'folder']) {
   test(`the ${mode} upload dialog waits for selection and uses the existing upload queue`, async t => {
     const workspace = await fixture(t)
@@ -234,6 +268,28 @@ test('closing an upload dialog or logging out prevents a late selection from upl
   workspace.startUpload('file')
   assert.equal(workspace.dialog.value, null)
   assert.deepEqual(calls('upload'), [])
+})
+
+test('an upload with an unknown write result stops the queue and asks the user to check the directory', async t => {
+  const workspace = await fixture(t)
+  api.upload.mock.mockImplementation(async () => { throw new ApiError(0, '连接中断') })
+  await workspace.uploadFiles([
+    new File(['first'], 'first.txt'),
+    new File(['second'], 'second.txt'),
+  ])
+  assert.equal(api.upload.mock.callCount(), 1)
+  assert.match(workspace.uploadFailures.value[0], /结果未确认/)
+})
+
+test('a failed delete refreshes the parent listing before reporting the error', async t => {
+  const workspace = await fixture(t)
+  api.remove.mock.mockImplementation(async () => { throw new ApiError(403, '不能删除') })
+  workspace.startDelete(folder)
+  const panel = workspace.dialog.value
+  await workspace.confirmDelete()
+  assert.equal(workspace.dialog.value, panel)
+  assert.match(panel.error, /不能删除/)
+  assert.deepEqual(calls('list'), [[from, false]])
 })
 
 test('listing unknown files does not scan them; opening one reads it once and saves with that version', async t => {
@@ -535,6 +591,32 @@ test('symlinks and special files can be copied individually', async t => {
   }
 })
 
+test('single and batch copy keep changed source paths on successful outcomes', async t => {
+  const workspace = await fixture(t)
+  const changedPaths = [folder.path, `${folder.path}/旧稿.txt`]
+  api.copy.mock.mockImplementation(async (source, path) => ({
+    ...entry(path, source === folder.path ? 'directory' : 'file'),
+    changedPaths: source === folder.path ? changedPaths : [],
+  }))
+
+  workspace.startOperation('copy', folder)
+  workspace.dialog.value.directory = '/' + target.path
+  await workspace.submitTransfer()
+  const folderResult = { path: folder.path, state: 'succeeded', destination: destination(folder), changedPaths }
+  assert.deepEqual(workspace.dialog.value.outcomes, [folderResult])
+  workspace.closeDialog()
+  await settle(() => !workspace.loading.value)
+
+  workspace.replaceSelection([folder.path, file.path])
+  workspace.startBatch('copy')
+  workspace.dialog.value.directory = '/' + target.path
+  await workspace.submitTransfer()
+  assert.deepEqual(workspace.dialog.value.outcomes.find(item => item.path === folder.path), folderResult)
+  assert.deepEqual(workspace.dialog.value.outcomes.find(item => item.path === file.path), {
+    path: file.path, state: 'succeeded', destination: destination(file),
+  })
+})
+
 for (const phase of ['preflight', 'write']) {
   test(`mixed batch copy reports a ${phase} permission denial only for the rejected item`, async t => {
     const device = entry(`${from}/device`, 'other')
@@ -580,8 +662,8 @@ test('invalid, stale or disabled drops and changed batch selections never prefli
     { name: 'source kind changed', items: [{ ...file, kind: 'directory' }] },
     { name: 'missing target', to: entry(`${from}/missing`, 'directory') },
     { name: 'target kind changed', to: { ...extra, kind: 'directory' } },
-    { name: 'hidden source', prepare: () => { workspace.filter.value = target.name } },
-    { name: 'hidden target', prepare: () => { workspace.filter.value = file.name } },
+    { name: 'hidden source', prepare: () => { workspace.setFilter(target.name) } },
+    { name: 'hidden target', prepare: () => { workspace.setFilter(file.name) } },
     { name: 'checking session', prepare: () => { workspace.session.value = 'checking' } },
     { name: 'logged-out session', prepare: () => { workspace.session.value = 'login' } },
     { name: 'list error', prepare: () => { workspace.listError.value = '列表读取失败' } },
@@ -600,7 +682,8 @@ test('invalid, stale or disabled drops and changed batch selections never prefli
     workspace.loading.value = false
     workspace.listError.value = ''
     workspace.dialog.value = null
-    workspace.filter.value = ''
+    workspace.setFilter('')
+    workspace.loading.value = false
     workspace.entries.value = [...rows]
     workspace.replaceSelection([file.path, folder.path])
     prepare?.()
@@ -673,8 +756,8 @@ test('storage refreshes on load, ignores stale or failed responses and resets on
   let call = 0
   api.storage.mock.mockImplementation(() => (++call === 1 ? first.promise : second.promise))
 
-  const firstLoad = workspace.load(from)
-  const secondLoad = workspace.load(from)
+  const firstLoad = workspace.loadStorage(true)
+  const secondLoad = workspace.loadStorage(true)
   const latest = { total: 2000, used: 1200, available: 800 }
   second.resolve(latest)
   await secondLoad

@@ -7,6 +7,7 @@ const { showSettings, crumbs = [], path, dropTarget } = defineProps<{
   showSettings?: boolean
   crumbs?: { name: string; path: string }[]
   path?: string
+  shortcuts?: string[]
   dropTarget?: string
   logoutBusy: boolean
 }>()
@@ -52,6 +53,12 @@ function submitPath() {
   emit('navigate', draft.value)
 }
 
+function openShortcut(event: Event) {
+  const field = event.target as HTMLSelectElement
+  if (field.value) emit('browse', field.value)
+  field.value = ''
+}
+
 watch(() => path, () => { void stopEditing() })
 </script>
 
@@ -75,6 +82,10 @@ watch(() => path, () => { void stopEditing() })
       </nav>
       <button v-if="path !== undefined && !editing" ref="editButton" type="button" class="icon-button" title="编辑路径" aria-label="编辑路径" @click="startEditing"><Pencil :size="17" aria-hidden="true" /></button>
     </div>
+    <select v-if="shortcuts?.length && !showSettings" class="mobile-shortcuts" aria-label="快捷目录" value="" @change="openShortcut">
+      <option value="" disabled>快捷目录</option>
+      <option v-for="target in shortcuts" :key="target" :value="target">{{ target }}</option>
+    </select>
     <button type="button" class="icon-button mobile-settings" title="设置" aria-label="设置" :aria-pressed="Boolean(showSettings)" @click="emit('settings', !showSettings)"><Settings :size="18" /></button>
     <button type="button" class="icon-button mobile-logout" title="退出登录" aria-label="退出登录" :disabled="logoutBusy" @click="emit('logout')"><LogOut :size="18" /></button>
   </header>

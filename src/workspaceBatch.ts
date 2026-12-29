@@ -2,27 +2,45 @@ import { ApiError, messageOf } from './api.ts'
 
 export type BatchMode = 'move' | 'copy' | 'delete'
 type BatchItem = { path: string; name: string }
+export type BatchResult = { path: string; itemCount?: number; changedPaths?: string[] }
 export type BatchOutcome = { path: string } & (
-  { state: 'succeeded'; destination?: string } | { state: 'skipped' } | { state: 'failed' | 'unknown'; error: string }
+  { state: 'succeeded'; destination?: string; itemCount?: number; changedPaths?: string[] } | { state: 'skipped' } | { state: 'failed' | 'unknown'; error: string }
 )
 
 export const batchLabels: Record<BatchMode, string> = { move: '批量移动', copy: '批量复制', delete: '批量删除' }
 
 export async function runBatch<T extends BatchItem>(items: readonly T[], handlers: {
   active(): boolean
-  execute(item: T): Promise<{ path: string } | void>
-  progress(current: { name: string; done: number; total: number }): void
+  execute(item: T, report?: (copied: number) => void): Promise<BatchResult | void>
+  progress(current: { name: string; done: number; total: number; copied?: number }): void
+  weight?(item: T): number
   failure?(reason: unknown): string
 }) {
   const outcomes: BatchOutcome[] = []
+  const weight = handlers.weight ?? (() => 1)
+  const weighted = Boolean(handlers.weight)
+  const total = weighted ? items.reduce((sum, item) => sum + Math.max(1, weight(item)), 0) : items.length
+  let done = 0
+  let copied = 0
   let stop: 'unauthorized' | 'unknown' | 'inactive' | null = null
   for (const item of items) {
     if (!handlers.active()) { stop = 'inactive'; break }
     const { path, name } = item
-    handlers.progress({ name, done: outcomes.length, total: items.length })
+    const progress = { name, done, total } as { name: string; done: number; total: number; copied?: number }
+    if (weighted) progress.copied = copied
+    handlers.progress(progress)
+    const itemWeight = Math.max(1, weight(item))
     try {
-      const entry = await handlers.execute(item)
-      outcomes.push(entry ? { path, state: 'succeeded', destination: entry.path } : { path, state: 'succeeded' })
+      const report = weighted
+        ? (itemCopied: number) => handlers.progress({ name, done, total, copied: Math.min(total, copied + Math.max(0, itemCopied)) })
+        : undefined
+      const entry = await handlers.execute(item, report)
+      const outcome: BatchOutcome = { path, state: 'succeeded' }
+      if (entry) outcome.destination = entry.path
+      if (entry?.itemCount !== undefined) outcome.itemCount = entry.itemCount
+      if (entry?.changedPaths?.length) outcome.changedPaths = entry.changedPaths
+      outcomes.push(outcome)
+      copied += itemWeight
     } catch (reason) {
       const status = reason instanceof ApiError ? reason.status : undefined
       if (status === 0 || status === 408 || status === 502 || status === 504 || (status !== undefined && status >= 200 && status < 300)) {
@@ -35,6 +53,7 @@ export async function runBatch<T extends BatchItem>(items: readonly T[], handler
       outcomes.push({ path, state: 'failed', error })
       if (status === 401) { stop = 'unauthorized'; break }
     }
+    done += itemWeight
   }
   for (let index = outcomes.length; index < items.length; index++) {
     outcomes.push({ path: items[index].path, state: 'skipped' })
