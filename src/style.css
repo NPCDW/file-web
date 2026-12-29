@@ -246,6 +246,7 @@ code, pre { font-family: ui-monospace, SFMono-Regular, Consolas, 'Liberation Mon
 .action-menu .menu-danger { color: var(--danger); }
 .action-menu .menu-danger:hover { color: var(--danger); background: var(--danger-soft); }
 .menu-divider { margin: 2px 3px; height: 1px; background: var(--line); }
+.row-menu { overflow-y: auto; overscroll-behavior-y: contain; }
 
 .notice { display: flex; align-items: flex-start; gap: 8px; padding: 9px 11px; border: 1px solid transparent; border-radius: 8px; font-size: 13px; overflow-wrap: anywhere; }
 .notice svg { flex: none; margin-top: 1px; }
@@ -333,7 +334,10 @@ body:has(.dialog[open]) { overflow: hidden; }
 .list-toolbar, .list-tools { flex-wrap: wrap; }
 .toolbar-action, .selection-actions .button { min-height: 37px; padding: 6px 10px; gap: 6px; font-size: 13px; }
 .toolbar-action.button-primary .button-chevron { color: inherit; }
-.create-menu, .upload-menu { left: 0; right: auto; }
+.upload-menu { left: 0; right: auto; }
+.upload-button-group { display: inline-flex; }
+.upload-button-group .upload-main { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+.upload-button-group .upload-toggle { width: 31px; padding-inline: 6px; margin-left: -1px; border-top-left-radius: 0; border-bottom-left-radius: 0; }
 .layout-switch { display: inline-flex; padding: 2px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface-soft); }
 .layout-switch .icon-button { width: 32px; height: 31px; border-radius: 6px; }
 .layout-switch .icon-button[aria-pressed='true'], .mobile-settings[aria-pressed='true'] { background: var(--accent-soft); color: var(--accent-strong); }

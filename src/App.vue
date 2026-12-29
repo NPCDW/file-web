@@ -3,7 +3,7 @@ import { computed, defineAsyncComponent, defineComponent, h, nextTick, ref, watc
 import {
   AlertCircle, ArrowDown, ArrowRight, ArrowUp, ArrowUpDown, Check, ChevronDown, ChevronRight, Copy, Download,
   Eye, EyeOff, FileArchive, FilePlus2, Folder, FolderOpen, FolderPlus, FolderUp, HardDrive, Info, KeyRound, LayoutGrid, List,
-  ListTree, LoaderCircle, LockKeyhole, LogOut, Pencil, Plus, RefreshCw, Save, Search, Settings, ShieldCheck, Trash2, Upload, X,
+  ListTree, LoaderCircle, LockKeyhole, LogOut, Pencil, RefreshCw, Save, Search, Settings, ShieldCheck, Trash2, Upload, X,
 } from 'lucide-vue-next'
 import { pathUrl } from './api'
 import type { Entry } from './api'
@@ -77,7 +77,7 @@ const layouts = [
 ] as const
 const isPreviewable = (entry: Entry) => canPreview(entry, preferences.value?.maxBytes)
 const isEditable = (entry: Entry) => canEdit(entry, preferences.value?.maxBytes)
-const menu = ref<{ kind: 'create' | 'upload' } | { kind: 'entry'; path: string } | null>(null)
+const menu = ref<{ kind: 'upload' } | { kind: 'entry'; path: string } | null>(null)
 let menuTrigger: HTMLElement | null = null
 const directoryName = computed(() => crumbs.value.at(-1)?.name ?? '我的文件')
 const columns: { key: SortKey; label: string }[] = [
@@ -360,17 +360,16 @@ watch(() => {
           <header class="list-toolbar">
             <div class="list-label"><div class="list-symbol"><List :size="19" /></div><h2 id="list-title">文件列表</h2><span class="count">{{ entries.length }} 项</span></div>
             <div class="list-tools">
+              <template v-if="!batchMode">
+                <button type="button" class="button button-white toolbar-action" :disabled="Boolean(listError)" @click="runAction(() => startOperation('new-folder'))"><FolderPlus :size="17" />新建文件夹</button>
+                <button type="button" class="button button-white toolbar-action" :disabled="Boolean(listError)" @click="runAction(() => startOperation('new-file'))"><FilePlus2 :size="17" />新建文件</button>
+              </template>
               <div v-if="!batchMode" class="menu-anchor" @click.stop>
-                <button type="button" class="button button-white toolbar-action" :aria-expanded="menu?.kind === 'create'" :disabled="Boolean(listError)" @click="toggleMenu($event, { kind: 'create' })"><Plus :size="17" />新建<ChevronDown :size="14" class="button-chevron" /></button>
-                <div v-if="menu?.kind === 'create'" class="action-menu create-menu" role="group" aria-label="新建项目">
-                  <button type="button" @click="runAction(() => startOperation('new-folder'))"><FolderPlus :size="17" />新建文件夹</button>
-                  <button type="button" @click="runAction(() => startOperation('new-file'))"><FilePlus2 :size="17" />新建文件</button>
+                <div class="upload-button-group">
+                  <button type="button" class="button button-white toolbar-action upload-main" :disabled="Boolean(upload || listError)" @click="runAction(() => startUpload('file'))"><Upload :size="17" />上传文件</button>
+                  <button type="button" class="button button-white toolbar-action upload-toggle" :aria-label="menu?.kind === 'upload' ? '收起上传选项' : '展开上传选项'" :aria-expanded="menu?.kind === 'upload'" :disabled="Boolean(upload || listError)" @click="toggleMenu($event, { kind: 'upload' })"><ChevronDown :size="14" class="button-chevron" /></button>
                 </div>
-              </div>
-              <div v-if="!batchMode" class="menu-anchor" @click.stop>
-                <button type="button" class="button button-white toolbar-action" :aria-expanded="menu?.kind === 'upload'" :disabled="Boolean(upload || listError)" @click="toggleMenu($event, { kind: 'upload' })"><Upload :size="17" />上传<ChevronDown :size="14" class="button-chevron" /></button>
                 <div v-if="menu?.kind === 'upload'" class="action-menu upload-menu" role="group" aria-label="上传项目">
-                  <button type="button" @click="runAction(() => startUpload('file'))"><Upload :size="17" />上传文件</button>
                   <button type="button" @click="runAction(() => startUpload('folder'))"><FolderUp :size="17" />上传文件夹</button>
                 </div>
               </div>
