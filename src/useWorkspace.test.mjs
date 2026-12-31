@@ -201,6 +201,72 @@ test('a completed upload does not supersede a pending typed navigation', async t
   assert.equal(workspace.entries.value[0].path, destination + '/existing')
 })
 
+for (const mode of ['file', 'folder', 'new-file', 'new-folder']) {
+  test(mode + ' keeps the dialog destination when a pending navigation completes', async t => {
+    const workspace = await fixture(t)
+    const listing = Promise.withResolvers()
+    api.list.mock.mockImplementationOnce(() => listing.promise)
+    api.create.mock.mockImplementation(async (path, kind) => entry(path, kind))
+    api.text.mock.mockImplementation(async () => textResult)
+    api.upload.mock.mockImplementation(async path => entry(path))
+    const navigating = workspace.navigate('/new')
+    const creating = mode.startsWith('new-')
+    if (creating) workspace.startOperation(mode)
+    else workspace.startUpload(mode)
+    listing.resolve({ directory: entry('new', 'directory'), entries: [] })
+    await navigating
+    assert.equal(workspace.path.value, 'new')
+    assert.equal(workspace.dialog.value.directory, from)
+    if (creating) {
+      workspace.dialog.value.value = 'note'
+      await workspace.submitOperation()
+      assert.equal(calls('create')[0][0], from + '/note')
+    } else {
+      const file = new File(['text'], 'note.txt')
+      if (mode === 'folder') Object.defineProperty(file, 'webkitRelativePath', { value: 'dir/note.txt' })
+      await workspace.submitUpload([file])
+      assert.deepEqual(calls('upload'), [[from + '/' + (file.webkitRelativePath || file.name), file]])
+      if (mode === 'folder') assert.deepEqual(calls('create'), [[from + '/dir', 'directory']])
+    }
+  })
+}
+
+test('a failed target jump refreshes the source after a successful move', async t => {
+  const workspace = await fixture(t)
+  workspace.startOperation('move', file)
+  workspace.dialog.value.directory = '/' + target.path
+  await workspace.submitTransfer()
+  assert.equal(workspace.dialog.value.outcomes[0].state, 'succeeded')
+  api.list.mock.mockImplementation(async path => {
+    if (path === target.path) throw new ApiError(503, '目标暂时不可用')
+    return { directory: entry(path, 'directory'), entries: rows.filter(item => item !== file) }
+  })
+  workspace.openTransferTarget()
+  await settle(() => !workspace.loading.value)
+  assert.deepEqual(calls('list'), [[target.path, false], [from, false]])
+  assert.equal(workspace.path.value, from)
+  assert.equal(workspace.entries.value.includes(file), false)
+  assert.equal(workspace.toast.value.text, '目标暂时不可用')
+})
+
+test('a deferred refresh survives superseded navigation and runs only on failure', async t => {
+  const workspace = await fixture(t)
+  const first = Promise.withResolvers()
+  const last = Promise.withResolvers()
+  api.list.mock.mockImplementationOnce(() => first.promise)
+  api.list.mock.mockImplementationOnce(() => last.promise, 1)
+  api.upload.mock.mockImplementation(async path => entry(path))
+  const old = workspace.navigate('/old')
+  await workspace.uploadFiles([new File(['text'], 'note.txt')])
+  const current = workspace.navigate('/current')
+  first.reject(new ApiError(503, '旧请求失败'))
+  await old
+  assert.deepEqual(calls('list'), [['old', true], ['current', true]])
+  last.reject(new ApiError(503, '当前请求失败'))
+  await current
+  assert.deepEqual(calls('list').at(-1), [from, false])
+})
+
 test('starting another directory request aborts the previous list request', async t => {
   const workspace = await fixture(t)
   const pending = Promise.withResolvers()
@@ -229,7 +295,7 @@ for (const mode of ['file', 'folder']) {
 
     workspace.startUpload(mode)
     const panel = workspace.dialog.value
-    assert.deepEqual(panel, { kind: 'upload', mode })
+    assert.deepEqual(panel, { kind: 'upload', mode, directory: from })
     assert.deepEqual(calls('create'), [])
     assert.deepEqual(calls('upload'), [])
     await workspace.submitUpload([])
@@ -279,6 +345,30 @@ test('an upload with an unknown write result stops the queue and asks the user t
   ])
   assert.equal(api.upload.mock.callCount(), 1)
   assert.match(workspace.uploadFailures.value[0], /结果未确认/)
+  assert.deepEqual(workspace.uploadReport.value, {
+    summary: '成功 0 项，失败 0 项，结果不明 1 项，未执行 1 项', skipped: ['second.txt'],
+  })
+})
+
+test('an interrupted folder upload reports pending directories and files by relative path', async t => {
+  const workspace = await fixture(t)
+  api.create.mock.mockImplementation(async path => {
+    if (path.endsWith('/blocked')) throw new ApiError(0, '连接中断')
+    return entry(path, 'directory')
+  })
+  const files = ['root/blocked/a.txt', 'root/other/b.txt'].map(path => {
+    const file = new File(['text'], path.split('/').at(-1))
+    return Object.defineProperty(file, 'webkitRelativePath', { value: path })
+  })
+  await workspace.uploadFolder(files)
+  assert.equal(api.create.mock.callCount(), 2)
+  assert.equal(api.upload.mock.callCount(), 0)
+  assert.deepEqual(workspace.uploadReport.value, {
+    summary: '成功 1 项，失败 0 项，结果不明 1 项，未执行 3 项',
+    skipped: ['root/other', 'root/blocked/a.txt', 'root/other/b.txt'],
+  })
+  await workspace.uploadFolder([])
+  assert.equal(workspace.uploadReport.value.skipped.length, 3)
 })
 
 test('a failed delete refreshes the parent listing before reporting the error', async t => {

@@ -10,7 +10,7 @@ export type Details = Surface & { kind: 'details' }
 type Content = Surface & { gated: boolean }
 export type Preview = Content & { kind: 'preview'; text: string; page: number }
 export type Editor = Content & { kind: 'editor'; asText: boolean; text: string; savedText: string; version: string | null; saving: boolean; discard: boolean }
-export type OperationForm = { kind: 'operation'; mode: Exclude<Operation, TransferMode>; entry?: Entry; value: string; pending: boolean; error: string }
+export type OperationForm = { kind: 'operation'; mode: Exclude<Operation, TransferMode>; directory: string; entry?: Entry; value: string; pending: boolean; error: string }
 export type DeleteForm = { kind: 'delete'; entry: Entry; pending: boolean; error: string }
 type BatchProgress = { name: string; done: number; total: number; copied?: number }
 export type BatchForm = {
@@ -23,7 +23,7 @@ export type TransferForm = {
   checks: TransferCheck[]; applyToAll: boolean; dropped: boolean
 }
 export type ArchiveForm = { kind: 'archive'; entry?: Entry; paths: string[]; format: ArchiveFormat; error: string }
-export type UploadForm = { kind: 'upload'; mode: UploadMode }
+export type UploadForm = { kind: 'upload'; mode: UploadMode; directory: string }
 export type Dialog = Details | Preview | Editor | OperationForm | DeleteForm | BatchForm | TransferForm | ArchiveForm | UploadForm
 
 export type DialogRef = ShallowRef<Dialog | null>

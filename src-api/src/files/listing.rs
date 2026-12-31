@@ -57,6 +57,7 @@ pub(crate) struct Listing {
     directory: Entry,
     entries: Vec<Entry>,
     total: usize,
+    skipped_paths: usize,
     next_cursor: Option<String>,
 }
 
@@ -73,6 +74,7 @@ struct Snapshot {
     order: ListOrder,
     directory: Entry,
     identity: (u64, u64, i64, i64, u64, i64, u64),
+    skipped_paths: usize,
     next_offset: usize,
     last_page: Option<(usize, usize)>,
     entries: Vec<Entry>,
@@ -117,6 +119,7 @@ impl Snapshot {
             directory: self.directory.clone(),
             entries: self.entries[start..end].to_vec(),
             total,
+            skipped_paths: self.skipped_paths,
             next_cursor: (end < total).then(|| format!("{}.{end}", self.id)),
         }
     }
@@ -194,10 +197,15 @@ impl Files {
         let directory = Entry::new(path, &stat);
         let mut entries = Vec::new();
         let mut string_bytes = 0;
+        let mut skipped_paths = 0;
         for item in Dir::read_from(&dir)? {
             let item = item?;
             let name = item.file_name();
+            if super::is_dot(name) || name.to_bytes().starts_with(super::TEMP_PREFIX.as_bytes()) {
+                continue;
+            }
             let Ok(display_name) = name.to_str() else {
+                skipped_paths += 1;
                 continue;
             };
             let child = if path.is_empty() {
@@ -205,10 +213,11 @@ impl Files {
             } else {
                 format!("{path}/{display_name}")
             };
-            if validate_path(&child, false).is_err()
-                || (!order.filter.is_empty()
-                    && !display_name.to_lowercase().contains(&order.filter))
-            {
+            if validate_path(&child, false).is_err() {
+                skipped_paths += 1;
+                continue;
+            }
+            if !order.filter.is_empty() && !display_name.to_lowercase().contains(&order.filter) {
                 continue;
             }
             let stat = match fs::statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {
@@ -256,6 +265,7 @@ impl Files {
                 directory,
                 entries,
                 total,
+                skipped_paths,
                 next_cursor: None,
             });
         }
@@ -265,6 +275,7 @@ impl Files {
             order,
             directory,
             identity: identity(&stat),
+            skipped_paths,
             next_offset: limit,
             last_page: None,
             bytes: string_bytes + entries.capacity() * size_of::<Entry>(),

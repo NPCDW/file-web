@@ -7,6 +7,7 @@ interface FolderUploadHandlers {
   active(): boolean
   progress(current: { phase: 'directory' | 'file'; name: string; done: number; total: number }): void
   failure(label: string, reason: unknown): void
+  skipped?(label: string): void
 }
 
 function planFolderUpload(destination: string, files: readonly File[]) {
@@ -75,6 +76,7 @@ export async function uploadFolderContents(destination: string, files: readonly 
     handlers.progress({ phase: 'directory', name, done: done++, total })
     if (failed.has(parentPath(name))) {
       failed.add(name)
+      handlers.skipped?.(name)
       continue
     }
     try {
@@ -91,14 +93,27 @@ export async function uploadFolderContents(destination: string, files: readonly 
     for (const { file, name } of uploads) {
       if (!handlers.active()) break
       handlers.progress({ phase: 'file', name, done: done++, total })
+      if (failed.has(parentPath(name))) {
+        if (handlers.skipped) handlers.skipped(name)
+        else handlers.failure(name, new Error('父文件夹创建失败，未上传此文件。'))
+        continue
+      }
       try {
-        if (failed.has(parentPath(name))) throw new Error('父文件夹创建失败，未上传此文件。')
         await handlers.upload(joinPath(destination, name), file)
         uploaded++
       } catch (reason) {
         if (!handlers.active()) break
         handlers.failure(name, reason)
       }
+    }
+  }
+  if (done < total && handlers.skipped) {
+    let index = 0
+    for (const name of directories) {
+      if (index++ >= done) handlers.skipped(name)
+    }
+    for (const { name } of uploads) {
+      if (index++ >= done) handlers.skipped(name)
     }
   }
   return { created, uploaded }

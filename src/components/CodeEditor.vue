@@ -8,7 +8,7 @@ import HtmlWorker from 'monaco-editor/esm/vs/language/html/html.worker.js?worker
 import JsonWorker from 'monaco-editor/esm/vs/language/json/json.worker.js?worker'
 import TypeScriptWorker from 'monaco-editor/esm/vs/language/typescript/ts.worker.js?worker'
 import { listEditorLanguages, resolveEditorLanguage } from '../editorLanguages'
-import { applyEditorChanges } from '../editorLineEndings'
+import { createEditorText } from '../editorLineEndings'
 import { monacoLanguageRegistrations } from '../monacoLanguages'
 import EditorLanguagePicker from './EditorLanguagePicker.vue'
 
@@ -42,8 +42,6 @@ const language = computed(() => resolveEditorLanguage(mode.value, detectedLangua
 let instance: MonacoTypes.editor.IStandaloneCodeEditor | undefined
 let model: MonacoTypes.editor.ITextModel | undefined
 let change: MonacoTypes.IDisposable | undefined
-let sourceText = ''
-let modelText = ''
 
 async function loadLanguage(id: string) {
   const service = languageContributions[id]
@@ -69,10 +67,8 @@ function detectLanguage(path: string) {
 onMounted(() => {
   if (!host.value) return
   try {
-    sourceText = props.modelValue
-    const hasBom = sourceText.startsWith('\uFEFF')
     model = monaco.editor.createModel(props.modelValue, 'plaintext', monaco.Uri.from({ scheme: 'inmemory', path: '/' + props.path }))
-    modelText = model.getValue()
+    const applyChanges = createEditorText(props.modelValue, model.getValueLength(), model.getEOL())
     instance = monaco.editor.create(host.value, {
       model,
       theme: editorTheme(props.dark),
@@ -88,11 +84,7 @@ onMounted(() => {
       padding: { top: 12, bottom: 12 },
     })
     change = model.onDidChangeContent(event => {
-      if (!model) return
-      const before = modelText
-      sourceText = applyEditorChanges(sourceText, before, event.changes, model.getEOL(), hasBom)
-      modelText = model.getValue()
-      emit('update:modelValue', sourceText)
+      emit('update:modelValue', applyChanges(event.changes, event.eol))
     })
     detectedLanguage.value = props.asText ? 'plaintext' : detectLanguage(props.path)
     instance.focus()

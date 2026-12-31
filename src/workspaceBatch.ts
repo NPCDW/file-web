@@ -19,7 +19,7 @@ export async function runBatch<T extends BatchItem>(items: readonly T[], handler
   const outcomes: BatchOutcome[] = []
   const weight = handlers.weight ?? (() => 1)
   const weighted = Boolean(handlers.weight)
-  const total = weighted ? items.reduce((sum, item) => sum + Math.max(1, weight(item)), 0) : items.length
+  let total = weighted ? items.reduce((sum, item) => sum + Math.max(1, weight(item)), 0) : items.length
   let done = 0
   let copied = 0
   let stop: 'unauthorized' | 'unknown' | 'inactive' | null = null
@@ -29,15 +29,22 @@ export async function runBatch<T extends BatchItem>(items: readonly T[], handler
     const progress = { name, done, total } as { name: string; done: number; total: number; copied?: number }
     if (weighted) progress.copied = copied
     handlers.progress(progress)
-    const itemWeight = Math.max(1, weight(item))
+    let itemWeight = Math.max(1, weight(item))
     try {
-      const report = weighted
-        ? (itemCopied: number) => handlers.progress({ name, done, total, copied: Math.min(total, copied + Math.max(0, itemCopied)) })
-        : undefined
-      const entry = await handlers.execute(item, report)
+      const report = (itemCopied: number) => {
+        const extra = Math.max(0, itemCopied - itemWeight)
+        handlers.progress({ name, done, total: total + extra, copied: copied + Math.max(0, itemCopied) })
+      }
+      const entry = await handlers.execute(item, weighted ? report : undefined)
       const outcome: BatchOutcome = { path, state: 'succeeded' }
       if (entry) outcome.destination = entry.path
-      if (entry?.itemCount !== undefined) outcome.itemCount = entry.itemCount
+      if (entry?.itemCount !== undefined) {
+        outcome.itemCount = entry.itemCount
+        if (weighted) {
+          total += entry.itemCount - itemWeight
+          itemWeight = entry.itemCount
+        }
+      }
       if (entry?.changedPaths?.length) outcome.changedPaths = entry.changedPaths
       outcomes.push(outcome)
       copied += itemWeight
@@ -64,6 +71,10 @@ export async function runBatch<T extends BatchItem>(items: readonly T[], handler
 export function batchSummary(outcomes: readonly BatchOutcome[]) {
   const counts = { succeeded: 0, failed: 0, unknown: 0, skipped: 0 }
   for (const { state } of outcomes) counts[state]++
+  return formatBatchCounts(counts)
+}
+
+export function formatBatchCounts(counts: Record<BatchOutcome['state'], number>) {
   const summary = [`成功 ${counts.succeeded} 项`, `失败 ${counts.failed} 项`, `未执行 ${counts.skipped} 项`]
   if (counts.unknown) summary.splice(2, 0, `结果不明 ${counts.unknown} 项`)
   return summary.join('，')

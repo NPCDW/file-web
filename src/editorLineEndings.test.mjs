@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { applyEditorChanges } from './editorLineEndings.ts'
+import { applyEditorChanges, createEditorText } from './editorLineEndings.ts'
 
 test('Monaco offsets exclude the BOM and count lone CR as a line break', () => {
   const change = { rangeOffset: 1, rangeLength: 1, text: 'X' }
@@ -49,4 +49,29 @@ test('multiple model edits map against one original source snapshot', () => {
     { rangeOffset: third, rangeLength: 5, text: 'three' },
   ], '\r\n')
   assert.equal(updated, 'one\r\nsecond\nthree\r\n')
+})
+
+for (const eol of ['\n', '\r\n']) {
+  test('cached offsets survive edits before and after mixed line endings, EOL width ' + eol.length, () => {
+    let source = '\uFEFF' + 'foo\r\nbar\nbaz\r'.repeat(1500) + 'tail'
+    const normalized = () => source.slice(1).replace(/\r\n?|\n/g, eol)
+    const apply = createEditorText(source, normalized().length, eol)
+    for (const index of [4000, 4010, 512, 100, 3500, 0, 4400]) {
+      const model = normalized()
+      const offset = model.split(eol).slice(0, index).join(eol).length + (index ? eol.length : 0)
+      const change = { rangeOffset: offset, rangeLength: 2, text: 'a\nb' }
+      const expected = applyEditorChanges(source, model, [change], eol)
+      source = apply([change])
+      assert.equal(source, expected)
+      assert.equal(normalized(), model.slice(0, offset) + 'a' + eol + 'b' + model.slice(offset + 2))
+    }
+  })
+}
+
+test('successive edits keep the BOM and preserve two lines across CR and LF boundaries', () => {
+  const apply = createEditorText('\uFEFFa\rb\nc', 5, '\n')
+  assert.equal(apply([{ rangeOffset: 2, rangeLength: 1, text: '' }]), '\uFEFFa\r\n\nc')
+  assert.equal(apply([{ rangeOffset: 3, rangeLength: 1, text: 'd' }]), '\uFEFFa\r\n\nd')
+  assert.equal(apply([{ rangeOffset: 0, rangeLength: 4, text: 'z\r\ny' }], '\r\n'), '\uFEFFz\r\ny')
+  assert.equal(apply([{ rangeOffset: 3, rangeLength: 1, text: 'x' }]), '\uFEFFz\r\nx')
 })

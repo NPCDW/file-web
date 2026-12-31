@@ -32,6 +32,7 @@ export interface ListingPage {
   directory: Entry
   entries: Entry[]
   total: number
+  skippedPaths?: number
   nextCursor: string | null
 }
 export type ListSort = 'name' | 'type' | 'size' | 'date'
@@ -149,7 +150,7 @@ export const api = {
       entries.push(...page.entries)
       cursor = page.nextCursor
     }
-    return { directory: first.directory, entries }
+    return { directory: first.directory, entries, skippedPaths: first.skippedPaths ?? 0 }
   },
   listAll: (path: string, signal?: AbortSignal) => api.listDirectories(path, signal),
   info: (path: string) => request<Entry>(pathUrl('info', path)),

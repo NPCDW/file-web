@@ -6,23 +6,57 @@ use std::sync::Arc;
 use super::*;
 use move_source::same_version;
 
+#[derive(Default)]
+struct CopyStats {
+    items: u64,
+    max_depth: usize,
+    max_suffix_bytes: usize,
+}
+
+impl CopyStats {
+    fn observe_path(&mut self, depth: usize, suffix_bytes: usize) {
+        self.max_depth = self.max_depth.max(depth);
+        self.max_suffix_bytes = self.max_suffix_bytes.max(suffix_bytes);
+    }
+
+    fn check_destination(&self, destination: &str) -> Result<()> {
+        if destination.split('/').count() + self.max_depth > MAX_DEPTH
+            || destination.len() + self.max_suffix_bytes > MAX_PATH
+        {
+            return Err(Error(
+                StatusCode::BAD_REQUEST,
+                "复制后的子项路径超限，请选择更浅的目录或缩短名称",
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct CopySnapshot {
     root: CopyNode,
     changes: BTreeSet<PathBuf>,
-    item_count: u64,
+    stats: CopyStats,
 }
 
 impl CopySnapshot {
-    pub(super) fn count(source: TransferItem<'_>) -> Result<u64> {
+    pub(super) fn count(source: TransferItem<'_>, destination: &str) -> Result<u64> {
         let (pinned, stat) = pin_entry(source.parent, source.name)?;
         source.verify_stat(&stat)?;
-        count_node(&pinned, &stat, 0)
+        let mut stats = CopyStats::default();
+        count_node(&pinned, &stat, 0, 0, &mut stats)?;
+        stats.check_destination(destination)?;
+        Ok(stats.items)
+    }
+
+    pub(super) fn max_suffix_bytes(&self) -> usize {
+        self.stats.max_suffix_bytes
     }
 
     pub(super) fn stage(
         source: TransferItem<'_>,
         target: &Destination,
         path: &str,
+        destination: &str,
         progress: Option<Arc<CopyProgress>>,
     ) -> Result<(Temp, Self)> {
         let (pinned, stat) = pin_entry(source.parent, source.name)?;
@@ -30,9 +64,8 @@ impl CopySnapshot {
         let path = Path::new(path);
         let mut changes = BTreeSet::new();
         let root = CopyNode::capture(&pinned, stat, path, 0, &mut changes)?;
-        let item_count = root.count();
         if let Some(progress) = &progress {
-            progress.set_total(item_count);
+            progress.set_total(root.count());
         }
         let mut watch = CopyWatch {
             before: Some(&root),
@@ -42,13 +75,14 @@ impl CopySnapshot {
         if !same_version(source.stat, &stat) {
             watch.changed();
         }
-        let temp = Temp::copy_pinned(&pinned, &stat, target, None, Some(watch), progress)?;
+        let (temp, stats) = Temp::copy_pinned(&pinned, &stat, target, None, Some(watch), progress)?;
+        stats.check_destination(destination)?;
         Ok((
             temp,
             Self {
                 root,
                 changes,
-                item_count,
+                stats,
             },
         ))
     }
@@ -69,7 +103,7 @@ impl CopySnapshot {
             .into_iter()
             .map(|path| path.to_string_lossy().into_owned())
             .collect();
-        (paths, self.item_count)
+        (paths, self.stats.items)
     }
 }
 
@@ -118,19 +152,32 @@ impl CopyNode {
     }
 }
 
-fn count_node(fd: &OwnedFd, stat: &Stat, depth: usize) -> Result<u64> {
+fn count_node(
+    fd: &OwnedFd,
+    stat: &Stat,
+    depth: usize,
+    suffix_bytes: usize,
+    stats: &mut CopyStats,
+) -> Result<()> {
+    stats.observe_path(depth, suffix_bytes);
+    stats.items += 1;
     if Kind::from(stat) != Kind::Directory {
-        return Ok(1);
+        return Ok(());
     }
     if depth >= MAX_DEPTH {
         return Err(Error::bad_path());
     }
-    let mut count = 1u64;
     for name in copy_names(fd)? {
         let (child, stat) = pin_entry(fd, &name)?;
-        count = count.saturating_add(count_node(&child, &stat, depth + 1)?);
+        count_node(
+            &child,
+            &stat,
+            depth + 1,
+            suffix_bytes + 1 + name.to_bytes().len(),
+            stats,
+        )?;
     }
-    Ok(count)
+    Ok(())
 }
 
 struct CopyWatch<'a> {
@@ -214,7 +261,7 @@ impl Temp {
     ) -> Result<Self> {
         let (pinned, stat) = pin_entry(source.parent, source.name)?;
         source.verify_stat(&stat)?;
-        Self::copy_pinned(&pinned, &stat, target, moving, None, None)
+        Self::copy_pinned(&pinned, &stat, target, moving, None, None).map(|(temp, _)| temp)
     }
 
     fn copy_pinned(
@@ -224,11 +271,12 @@ impl Temp {
         moving: Option<&MoveSource>,
         mut watch: Option<CopyWatch<'_>>,
         progress: Option<Arc<CopyProgress>>,
-    ) -> Result<Self> {
+    ) -> Result<(Self, CopyStats)> {
         let mut copy = TreeCopy {
+            stats: CopyStats::default(),
             moving,
             links: BTreeMap::new(),
-            progress: progress.clone(),
+            progress,
         };
         copy.check_mount(pinned)?;
         let kind = Kind::from(stat);
@@ -239,7 +287,7 @@ impl Temp {
                 copy.copied();
             }
             Kind::Directory => {
-                copy.directory(pinned, &temp.mkdir()?, 0, watch.as_mut())?;
+                copy.directory(pinned, &temp.mkdir()?, 0, 0, watch.as_mut())?;
                 copy.copied();
             }
             Kind::Symlink | Kind::Other => {
@@ -254,18 +302,20 @@ impl Temp {
         if let Some(watch) = &mut watch {
             watch.observe(&fs::fstat(pinned)?);
         }
-        Ok(temp)
+        Ok((temp, copy.stats))
     }
 }
 
 struct TreeCopy<'a> {
+    stats: CopyStats,
     moving: Option<&'a MoveSource>,
     links: BTreeMap<(u64, u64), (OwnedFd, CString)>,
     progress: Option<Arc<CopyProgress>>,
 }
 
 impl TreeCopy<'_> {
-    fn copied(&self) {
+    fn copied(&mut self) {
+        self.stats.items += 1;
         if let Some(progress) = &self.progress {
             progress.increment();
         }
@@ -295,6 +345,7 @@ impl TreeCopy<'_> {
         source: &OwnedFd,
         target: &OwnedFd,
         depth: usize,
+        suffix_bytes: usize,
         mut watch: Option<&mut CopyWatch<'_>>,
     ) -> Result<()> {
         if depth >= MAX_DEPTH {
@@ -329,6 +380,8 @@ impl TreeCopy<'_> {
             if let Some(watch) = &mut watch {
                 watch.observe(&stat);
             }
+            let child_bytes = suffix_bytes + 1 + name.to_bytes().len();
+            self.stats.observe_path(depth + 1, child_bytes);
             self.check_mount(&child)?;
             let kind = Kind::from(&stat);
             let linked = self.moving.is_some() && kind != Kind::Directory && stat.st_nlink > 1;
@@ -342,7 +395,7 @@ impl TreeCopy<'_> {
                 Kind::Directory => {
                     fs::mkdirat(target, name, Mode::from_bits_truncate(0o755))?;
                     let dest = fs::openat(target, name, dir_flags(), Mode::empty())?;
-                    self.directory(&child, &dest, depth + 1, watch.as_mut())?;
+                    self.directory(&child, &dest, depth + 1, child_bytes, watch.as_mut())?;
                     self.copied();
                 }
                 Kind::File => {
@@ -447,4 +500,46 @@ fn sync_entry(parent: &OwnedFd, name: &CStr, stat: &Stat) -> Result<()> {
         _ => fs::fsync(parent)?,
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs as disk;
+
+    #[test]
+    fn copy_result_counts_staged_items_when_a_child_disappears_after_capture() {
+        let root = tempfile::tempdir().unwrap();
+        let tree = root.path().join("tree");
+        disk::create_dir(&tree).unwrap();
+        disk::write(tree.join("stable"), b"stable").unwrap();
+        disk::write(tree.join("removed"), b"removed").unwrap();
+        let files = Files::new(root.path()).unwrap();
+        let paths = files
+            .transfer_paths(TransferMode::Copy, "tree", "copy")
+            .unwrap();
+        let source = paths.source();
+        let (pinned, stat) = pin_entry(source.parent, source.name).unwrap();
+        let mut changes = BTreeSet::new();
+        let path = Path::new("tree");
+        let before = CopyNode::capture(&pinned, stat, path, 0, &mut changes).unwrap();
+        assert_eq!(before.count(), 3);
+
+        disk::remove_file(tree.join("removed")).unwrap();
+        let watch = CopyWatch {
+            before: Some(&before),
+            path: path.to_owned(),
+            changes: &mut changes,
+        };
+        let (_temp, stats) =
+            Temp::copy_pinned(&pinned, &stat, &paths.to, None, Some(watch), None).unwrap();
+        let snapshot = CopySnapshot {
+            root: before,
+            changes,
+            stats,
+        };
+        let (changed, count) = snapshot.changed_paths(source, "tree");
+        assert_eq!(count, 2);
+        assert!(changed.iter().any(|name| name == "tree/removed"));
+    }
 }

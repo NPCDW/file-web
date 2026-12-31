@@ -12,6 +12,31 @@ const renderer = createRenderer({
   nextSibling: () => null,
 })
 
+test('a late 404 after dismissing an archive cannot replace the next ready link', async t => {
+  t.mock.method(globalThis, 'setTimeout', (callback, delay) => {
+    if (delay === 1500) queueMicrotask(callback)
+  })
+  const started = Promise.withResolvers()
+  const oldStatus = Promise.withResolvers()
+  t.mock.method(api, 'createArchive', async (_paths, _format, id) => ({ id }))
+  t.mock.method(api, 'archiveStatus', async () => ({ state: 'ready', filename: 'new.tar.gz' }))
+  api.archiveStatus.mock.mockImplementationOnce(() => {
+    started.resolve()
+    return oldStatus.promise
+  })
+  const archive = useArchive(() => true, () => 1, () => {})
+  const first = archive.create(['old'], 'zip')
+  await started.promise
+  archive.dismiss()
+  await archive.create(['new'], 'tar.gz')
+  const link = archive.task.value
+  assert.equal(link.state, 'ready')
+  oldStatus.reject(new ApiError(404, '已过期'))
+  await first
+  assert.equal(archive.task.value, link)
+  assert.equal(archive.busy.value, false)
+})
+
 test('archive creation retries the same request ID after an unknown result and keeps its ready link', async t => {
   t.mock.method(globalThis, 'setTimeout', (callback, delay) => {
     if (delay === 1500) queueMicrotask(callback)

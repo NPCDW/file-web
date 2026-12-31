@@ -1,4 +1,5 @@
-import { ref } from 'vue'
+import { ref, shallowRef } from 'vue'
+import { formatBatchCounts } from './workspaceBatch.ts'
 import { api, isUncertainResult, messageOf } from './api.ts'
 import { joinPath, validateName } from './files.ts'
 import { uploadFolderContents } from './folderUpload.ts'
@@ -6,19 +7,6 @@ import type { DialogRef } from './workspaceDialog.ts'
 import type { FolderFiles, UploadMode } from './uploadSelection.ts'
 
 export type UploadProgress = { phase: 'directory' | 'file'; name: string; done: number; total: number }
-
-function folderUploadCount(files: FolderFiles) {
-  const directories = new Set(files.directories ?? [])
-  for (const file of files) {
-    const parts = file.webkitRelativePath.split('/')
-    let path = ''
-    for (const part of parts.slice(0, -1)) {
-      path = joinPath(path, part)
-      directories.add(path)
-    }
-  }
-  return files.length + directories.size
-}
 
 export function useUploads(options: {
   active(): boolean
@@ -30,19 +18,34 @@ export function useUploads(options: {
 }) {
   const progress = ref<UploadProgress | null>(null)
   const failures = ref<string[]>([])
+  const report = shallowRef<{ summary: string; skipped: string[] } | null>(null)
 
-  function submit(mode: UploadMode, files: FolderFiles) {
-    return mode === 'folder' ? uploadFolder(files) : uploadFiles(files)
+  function recordFailure(name: string, reason: unknown) {
+    const uncertain = isUncertainResult(reason)
+    failures.value.push(name + '：' + (uncertain ? '服务端结果未确认，请检查目录后再决定是否重试。' : messageOf(reason)))
+    return uncertain
   }
 
-  async function uploadFiles(files: readonly File[]) {
+  function reportResults(succeeded: number, uncertain: boolean, skipped: string[]) {
+    if (!failures.value.length) return
+    const unknown = Number(uncertain)
+    const summary = formatBatchCounts({ succeeded, failed: failures.value.length - unknown, unknown, skipped: skipped.length })
+    report.value = { summary, skipped }
+  }
+
+  function submit(mode: UploadMode, files: FolderFiles, destination = options.path()) {
+    return mode === 'folder' ? uploadFolder(files, destination) : uploadFiles(files, destination)
+  }
+
+  async function uploadFiles(files: readonly File[], destination = options.path()) {
     if (!files.length || progress.value || !options.active()) return
-    const destination = options.path()
     const revision = options.revision()
-    failures.value = []
+    reset()
     progress.value = { phase: 'file', total: files.length, done: 0, name: files[0].name }
     let successes = 0
-    for (const file of files) {
+    let uncertain = false
+    const skipped: string[] = []
+    for (const [index, file] of files.entries()) {
       if (revision !== options.revision()) return
       progress.value.name = file.name
       try {
@@ -52,32 +55,31 @@ export function useUploads(options: {
         successes++
       } catch (reason) {
         if (revision !== options.revision()) return
-        const uncertain = isUncertainResult(reason)
-        failures.value.push(file.name + '：' + (uncertain ? '服务端结果未确认，请检查目录后再决定是否重试。' : messageOf(reason)))
-        if (uncertain) break
+        uncertain = recordFailure(file.name, reason)
+        if (uncertain) {
+          for (const remaining of files.slice(index + 1)) skipped.push(remaining.name)
+          break
+        }
       }
       if (revision !== options.revision()) return
       progress.value.done++
     }
     progress.value = null
+    reportResults(successes, uncertain, skipped)
     if (successes) options.flash('已上传 ' + successes + ' 个文件。')
     if (destination === options.path()) options.refresh()
     else if (successes) options.refreshStorage()
   }
 
-  async function uploadFolder(files: FolderFiles) {
+  async function uploadFolder(files: FolderFiles, destination = options.path()) {
     if ((!files.length && !files.directories?.length) || progress.value || !options.active()) return
-    const destination = options.path()
     const revision = options.revision()
     const isCurrent = () => options.active() && revision === options.revision()
-    failures.value = []
-    progress.value = {
-      phase: 'directory',
-      total: folderUploadCount(files),
-      done: 0,
-      name: files[0]?.webkitRelativePath?.split('/')[0] || files.directories?.[0] || '文件夹',
-    }
+    reset()
+    // Reserve the queue while validating the folder, even if planning rejects it.
+    progress.value = { phase: 'directory', name: files.directories?.[0] ?? '文件夹', done: 0, total: 1 }
     let uncertain = false
+    const skipped: string[] = []
     try {
       const { created, uploaded } = await uploadFolderContents(destination, files, {
         active: () => isCurrent() && !uncertain,
@@ -85,12 +87,13 @@ export function useUploads(options: {
         upload: (target, file) => api.upload(target, file),
         progress: current => { if (isCurrent()) progress.value = current },
         failure: (label, reason) => {
-          const unknown = isUncertainResult(reason)
-          if (isCurrent()) failures.value.push(label + '：' + (unknown ? '服务端结果未确认，请检查目录后再决定是否重试。' : messageOf(reason)))
-          if (unknown) uncertain = true
+          if (isCurrent()) uncertain = recordFailure(label, reason)
         },
+        skipped: label => skipped.push(label),
       })
-      if (isCurrent() && (created || uploaded)) options.flash('已创建 ' + created + ' 个文件夹，上传 ' + uploaded + ' 个文件。')
+      if (!isCurrent()) return
+      reportResults(created + uploaded, uncertain, skipped)
+      if (created || uploaded) options.flash('已创建 ' + created + ' 个文件夹，上传 ' + uploaded + ' 个文件。')
     } catch (reason) {
       if (isCurrent()) failures.value.push(messageOf(reason))
     } finally {
@@ -102,12 +105,17 @@ export function useUploads(options: {
     }
   }
 
-  function reset() {
-    progress.value = null
+  function dismissReport() {
+    report.value = null
     failures.value = []
   }
 
-  return { progress, failures, submit, uploadFiles, uploadFolder, reset }
+  function reset() {
+    progress.value = null
+    dismissReport()
+  }
+
+  return { progress, failures, report, dismissReport, submit, uploadFiles, uploadFolder, reset }
 }
 
 export function useUploadDialog(options: Parameters<typeof useUploads>[0] & { dialog: DialogRef }) {
@@ -117,18 +125,19 @@ export function useUploadDialog(options: Parameters<typeof useUploads>[0] & { di
 
   function startUpload(mode: UploadMode) {
     if (!active() || upload.value || dialog.value) return
-    dialog.value = { kind: 'upload', mode }
+    dialog.value = { kind: 'upload', mode, directory: options.path() }
   }
 
   function submitUpload(files: FolderFiles) {
     const panel = dialog.value
     if (panel?.kind !== 'upload' || (!files.length && !files.directories?.length) || upload.value || !active()) return
     dialog.value = null
-    return uploads.submit(panel.mode, files)
+    return uploads.submit(panel.mode, files, panel.directory)
   }
 
   return {
-    upload, uploadFailures: uploads.failures, startUpload, submitUpload,
+    upload, uploadFailures: uploads.failures, uploadReport: uploads.report, dismissUploadReport: uploads.dismissReport,
+    startUpload, submitUpload,
     uploadFiles: uploads.uploadFiles, uploadFolder: uploads.uploadFolder, reset: uploads.reset,
   }
 }

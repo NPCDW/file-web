@@ -84,6 +84,7 @@ export function useArchive(active: () => boolean, revision: () => number, flash:
         try {
           status = await api.archiveStatus(id, signal)
         } catch (reason) {
+          if (!current()) return
           if (isUncertainResult(reason)) continue
           if (reason instanceof ApiError && reason.status === 404) {
             task.value = { format, state: 'expired' }

@@ -47,6 +47,28 @@ test('server page order and totals remain authoritative across continuations', a
   assert.equal(listing.nextCursor.value, null)
 })
 
+test('skipped paths belong to the current snapshot and reset on navigation', async t => {
+  const { listing } = fixture(t, async path => path === 'deep'
+    ? { ...page([], 0), skippedPaths: 3 }
+    : page([], 0))
+  await listing.load('deep')
+  assert.equal(listing.skippedPaths.value, 3)
+  await listing.load('other')
+  assert.equal(listing.skippedPaths.value, 0)
+})
+
+test('a nearest-parent fallback refreshes the original directory after a pending write', async t => {
+  const pending = Promise.withResolvers()
+  const { listing } = fixture(t, async path => path === 'gone' ? pending.promise : page([entry('new')], 1))
+  const navigation = listing.navigate('/gone')
+  listing.refresh()
+  pending.resolve(page([], 0))
+  await navigation
+  assert.equal(listing.path.value, '')
+  assert.deepEqual(listing.entries.value.map(item => item.path), ['new'])
+  assert.equal(listing.loading.value, false)
+})
+
 test('simultaneous scroll and select-all share one continuation request', async t => {
   let continuationCalls = 0
   const next = Promise.withResolvers()

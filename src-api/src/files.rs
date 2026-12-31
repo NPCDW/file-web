@@ -426,7 +426,7 @@ impl Files {
     ) -> Result<TransferCheck> {
         let paths = self.transfer_paths(mode, source, destination)?;
         let item_count = (mode == TransferMode::Copy && include_count)
-            .then(|| CopySnapshot::count(paths.source()))
+            .then(|| CopySnapshot::count(paths.source(), destination))
             .transpose()?;
         Ok(TransferCheck {
             conflict: paths.conflict(),
@@ -482,8 +482,13 @@ impl Files {
         let source_item = paths.source();
         let (temp, move_source, source_manifest) = match mode {
             TransferMode::Copy => {
-                let (temp, manifest) =
-                    CopySnapshot::stage(source_item, &paths.to, source, copy_progress)?;
+                let (temp, manifest) = CopySnapshot::stage(
+                    source_item,
+                    &paths.to,
+                    source,
+                    destination,
+                    copy_progress,
+                )?;
                 (Some(temp), None, Some(manifest))
             }
             TransferMode::Move
@@ -565,7 +570,10 @@ impl Files {
                 match (policy, conflict) {
                     (Rename, _) => {
                         let prefix_len = destination.len() - new_name.to_bytes().len();
-                        let limit = MAX_PATH.saturating_sub(prefix_len);
+                        let suffix_bytes = source_manifest
+                            .as_ref()
+                            .map_or(0, CopySnapshot::max_suffix_bytes);
+                        let limit = MAX_PATH.saturating_sub(prefix_len + suffix_bytes);
                         let renamed = publication.publish_renamed(&new_name, limit)?;
                         let path = format!(
                             "{}{}",

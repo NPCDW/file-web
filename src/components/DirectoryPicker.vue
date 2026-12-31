@@ -9,7 +9,7 @@ const props = defineProps<{ initialDirectory: string }>()
 const value = defineModel<string>({ required: true })
 const field = ref<HTMLInputElement>()
 const opened = reactive(new Set<string>())
-const listings = reactive(new Map<string, { pending: true } | { entries: Entry[] } | { error: string }>())
+const listings = reactive(new Map<string, { pending: true } | { entries: Entry[]; skippedPaths: number } | { error: string }>())
 const controller = new AbortController()
 const selected = computed(() => {
   if (!value.value) return null
@@ -34,10 +34,10 @@ async function readChildren(path: string) {
   if (current && 'pending' in current) return
   listings.set(path, { pending: true })
   try {
-    const { entries } = await api.listDirectories(path, controller.signal)
+    const { entries, skippedPaths } = await api.listDirectories(path, controller.signal)
     const directories = entries.sort((a, b) => collator.compare(a.name, b.name))
     if (controller.signal.aborted) return
-    listings.set(path, { entries: directories })
+    listings.set(path, { entries: directories, skippedPaths })
     return directories
   } catch (reason) {
     if (!controller.signal.aborted) listings.set(path, { error: messageOf(reason) })
@@ -87,6 +87,7 @@ onBeforeUnmount(() => controller.abort())
         <template v-for="list in [listings.get(row.path)]" :key="row.path">
           <p v-if="list && 'pending' in list" class="directory-status" role="status"><LoaderCircle :size="15" class="spin" />正在读取…</p>
           <div v-else-if="list && 'error' in list" class="directory-status"><span role="alert">{{ list.error }}</span><button type="button" class="button button-white" @click="readChildren(row.path)">重试</button></div>
+          <p v-else-if="list && 'entries' in list && list.skippedPaths" class="directory-status">{{ list.skippedPaths }} 项因路径超限或名称不受支持而无法显示。</p>
           <p v-else-if="list && 'entries' in list && !list.entries.length" class="directory-status">没有子目录</p>
         </template>
       </template>

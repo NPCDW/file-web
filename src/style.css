@@ -258,6 +258,8 @@ code, pre { font-family: ui-monospace, SFMono-Regular, Consolas, 'Liberation Mon
 .upload-notice progress { width: min(28%, 140px); margin-top: 4px; margin-left: auto; accent-color: var(--accent); }
 .upload-errors { align-items: center; justify-content: space-between; }
 .upload-errors ul { margin-top: 3px; padding-left: 19px; }
+.upload-errors summary { margin-top: 5px; cursor: pointer; }
+.upload-errors pre { max-height: 180px; overflow: auto; white-space: pre-wrap; font: inherit; }
 .archive-notice { align-items: center; justify-content: space-between; margin-bottom: 12px; }
 .archive-notice p, .archive-download { display: flex; align-items: center; gap: 6px; }
 .archive-download { width: fit-content; margin-top: 3px; color: var(--accent-strong); font-weight: 700; }

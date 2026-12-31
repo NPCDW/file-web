@@ -770,8 +770,95 @@ async fn create_save_copy_move_and_delete_without_overwriting() {
 }
 
 #[tokio::test]
+async fn copies_reserve_path_bytes_for_descendants_even_when_renamed() {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    fs::create_dir(root.join("tree")).unwrap();
+    let child = "文".repeat(78);
+    fixture.fixture(&format!("tree/{child}"), "text");
+    let prefix = format!("{}/", "x".repeat(255)).repeat(15);
+    fs::create_dir_all(root.join(&prefix)).unwrap();
+    let target = format!("{prefix}{}", "t".repeat(20));
+    assert_eq!(target.len() + 1 + child.len(), 4095);
+    let too_long = format!("{target}t");
+    assert_api_error(
+        fixture.transfer("copy", "tree", &too_long, None).await,
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert!(!root.join(&too_long).exists());
+    for policy in [None, Some("rename")] {
+        let response = fixture.transfer("copy", "tree", &target, policy).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let result = json_body(response).await;
+        let path = result["path"].as_str().unwrap();
+        assert_eq!(path == target, policy.is_none());
+        assert!(path.len() + 1 + child.len() <= 4095);
+        assert_eq!(fs::read_dir(root.join(path)).unwrap().count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn nested_paths_are_checked_for_copies_and_reported_after_a_move() {
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    fs::create_dir(root.join("reports")).unwrap();
+    fixture.fixture("reports/note.txt", "text");
+    let parent = "d/".repeat(127);
+    fs::create_dir_all(root.join(&parent)).unwrap();
+    let target = format!("{parent}reports");
+    let check = fixture
+        .call(
+            "POST",
+            "/api/transfer/check",
+            Some(json!({
+                "mode": "copy", "source": "reports", "destination": target, "includeCount": true
+            })),
+        )
+        .await;
+    assert_api_error(check, StatusCode::BAD_REQUEST).await;
+    assert_api_error(
+        fixture.transfer("copy", "reports", &target, None).await,
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert!(!root.join(&target).exists());
+    let valid = format!("{}copy", "d/".repeat(126));
+    assert_eq!(
+        fixture
+            .transfer("copy", "reports", &valid, None)
+            .await
+            .status(),
+        StatusCode::CREATED
+    );
+    assert!(root.join(valid).join("note.txt").is_file());
+
+    assert_eq!(
+        fixture
+            .transfer("move", "reports", &target, None)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let page = json_body(
+        fixture
+            .call("GET", &format!("/api/list?path={target}"), None)
+            .await,
+    )
+    .await;
+    assert_eq!(page["total"], 0);
+    assert_eq!(page["skippedPaths"], 1);
+    assert_eq!(
+        fs::read(root.join(target).join("note.txt")).unwrap(),
+        b"text"
+    );
+}
+
+#[tokio::test]
 async fn cursor_listing_is_stable_bounded_and_scoped_to_the_session_and_query() {
     let fixture = Fixture::new();
+    fixture.fixture(r"unsupported\name", "hidden");
+    fixture.fixture(".file-web-tmp-skip", "reserved");
     for index in 0..7 {
         fixture.fixture(&format!("file-{index}.txt"), "text\n");
     }
@@ -784,6 +871,7 @@ async fn cursor_listing_is_stable_bounded_and_scoped_to_the_session_and_query() 
     )
     .await;
     assert_eq!(first["total"], 8);
+    assert_eq!(first["skippedPaths"], 1);
     let cursor = first["nextCursor"].as_str().unwrap();
     let cursor_query = format!("/api/list?limit=3&cursor={cursor}");
     let second = json_body(
@@ -792,6 +880,7 @@ async fn cursor_listing_is_stable_bounded_and_scoped_to_the_session_and_query() 
             .await,
     )
     .await;
+    assert_eq!(second["skippedPaths"], 1);
     assert_eq!(second["entries"][0]["name"], "file-2.txt");
     assert_eq!(second["entries"][1]["name"], "file-3.txt");
     let replay = fixture

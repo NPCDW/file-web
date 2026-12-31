@@ -34,12 +34,12 @@ const { preference: themePreference, dark } = useTheme()
 const {
   session, token, loginBusy, loginError, loginNotice, logoutBusy, path, entries, storage, loading, listError, filter,
   settings, settingsLoading, settingsError, settingsSaving, loadSettings, updateSettings, addShortcut,
-  sort, crumbs, visibleEntries, dialog, dialogBusy, dirty, upload, uploadFailures, downloading, toast,
+  sort, crumbs, visibleEntries, dialog, dialogBusy, dirty, upload, uploadFailures, uploadReport, dismissUploadReport, downloading, toast,
   entryFor, selectedEntries, selectedCount, allSelected, isSelected, toggleSelection, replaceSelection, clearSelection,
   startBatch, submitBatch, moveEntriesTo, submitTransfer, transferConflicts, pendingTransferConflicts, transferConflict, resolveTransferConflict, openTransferTarget,
   archiveTask, startArchive, submitArchive, archiveDownloadStarted, dismissArchive,
   connect, disconnect, load, navigate, changeSort, openEntry, openDetails, confirmOpen, mediaFailed, saveEditor, startOperation, submitOperation,
-  startDelete, confirmDelete, closeDialog, startUpload, submitUpload, download, totalEntries, nextCursor, loadingMore, loadMore, loadMoreError, setFilter,
+  startDelete, confirmDelete, closeDialog, startUpload, submitUpload, download, totalEntries, skippedPaths, nextCursor, loadingMore, loadMore, loadMoreError, setFilter,
   selectAllResults: selectAllResultsAsync, selectingAll,
 } = useWorkspace()
 
@@ -111,7 +111,7 @@ const dialogSubtitle = computed(() => {
   const panel = dialog.value
   if (panel?.kind === 'batch' || (panel?.kind === 'transfer' && panel.batch)) return `${panel.entries.length} 个所选项目`
   if (panel?.kind === 'archive' && !panel.entry) return `${panel.paths.length} 个所选项目`
-  if (panel?.kind === 'upload') return `上传到 /${path.value}`
+  if (panel?.kind === 'upload') return `上传到 /${panel.directory}`
   return dialogEntry.value?.name
 })
 const batchProgress = computed(() => {
@@ -374,8 +374,16 @@ watch(() => {
         </section>
 
         <div v-if="upload" class="notice notice-info upload-notice" role="status"><LoaderCircle :size="17" class="spin" /><span>{{ upload.phase === 'directory' ? '正在创建文件夹' : '正在上传文件' }} {{ Math.min(upload.done + 1, upload.total) }} / {{ upload.total }}：<strong>{{ upload.name }}</strong></span><progress :value="upload.done" :max="upload.total" aria-label="上传进度" /></div>
-        <section v-if="uploadFailures.length" class="notice notice-error upload-errors" aria-label="上传错误">
-          <div><strong>有项目未能上传</strong><ul><li v-for="(failure, index) in uploadFailures" :key="index">{{ failure }}</li></ul></div><button type="button" class="icon-button" aria-label="关闭上传错误" @click="uploadFailures = []"><X :size="17" /></button>
+        <section v-if="!upload && uploadFailures.length" class="notice notice-error upload-errors" aria-label="上传错误">
+          <div>
+            <strong>{{ uploadReport?.summary ?? '未能开始上传' }}</strong>
+            <ul><li v-for="(failure, index) in uploadFailures" :key="index">{{ failure }}</li></ul>
+            <details v-if="uploadReport?.skipped.length">
+              <summary>查看未执行的项目</summary>
+              <pre>{{ uploadReport.skipped.join('\n') }}</pre>
+            </details>
+          </div>
+          <button type="button" class="icon-button" aria-label="关闭上传错误" @click="dismissUploadReport"><X :size="17" /></button>
         </section>
         <div v-if="archiveTask" class="notice archive-notice" :class="archiveTask.state === 'failed' ? 'notice-error' : 'notice-info'">
           <p v-if="archiveTask.state === 'preparing'" role="status"><LoaderCircle :size="17" class="spin" />正在准备 {{ archiveFormatLabels[archiveTask.format] }} 压缩包…</p>
@@ -429,6 +437,7 @@ watch(() => {
               </template>
             </div>
           </header>
+          <p v-if="skippedPaths && !listError" class="notice notice-warning" role="status"><AlertCircle :size="17" />此目录有 {{ skippedPaths }} 项因路径超限或名称不受支持而无法显示。</p>
           <div v-if="!listError && visibleEntries.length" class="list-sort" :class="{ 'list-sort-table': activeLayout === 'list' }">
             <label for="entry-sort">排序</label>
             <select id="entry-sort" :value="sort.key" @change="selectSort"><option v-for="column in columns" :key="column.key" :value="column.key">{{ column.label }}</option></select>
@@ -439,6 +448,10 @@ watch(() => {
             <div class="state-actions"><button v-if="path" type="button" class="button button-white" @click="load(parentPath(path))">返回上级</button><button type="button" class="button button-soft" @click="load()"><RefreshCw :size="16" />重试</button></div>
           </div>
           <div v-else-if="loading && !entries.length" class="list-state" role="status"><LoaderCircle :size="26" class="spin state-loader" /><p>正在读取目录…</p></div>
+          <div v-else-if="!visibleEntries.length && skippedPaths && !filter.trim()" class="list-state">
+            <h3>没有可显示的项目</h3>
+            <p>可尝试将此目录移到较浅的位置，或在服务器上调整文件名。</p>
+          </div>
           <div v-else-if="!visibleEntries.length && !nextCursor" class="list-state">
             <span class="state-icon"><Search v-if="filter.trim()" :size="30" /><FolderOpen v-else :size="33" :stroke-width="1.65" /></span>
             <h3>{{ filter.trim() ? '没有匹配的项目' : '这个目录还是空的' }}</h3>
@@ -545,7 +558,7 @@ watch(() => {
         <form id="operation-form" class="operation-form" @submit.prevent="submitOperation">
           <label for="operation-value">{{ dialog.mode === 'new-folder' ? '文件夹名称' : dialog.mode === 'new-file' ? '文件名称' : '新名称' }}</label>
           <input id="operation-value" ref="dialogInput" v-model="dialog.value" :placeholder="dialog.mode === 'new-folder' ? '例如：工作资料' : '例如：记录.txt'" :disabled="dialog.pending" aria-describedby="operation-hint" autocomplete="off" spellcheck="false" />
-          <p id="operation-hint" class="form-hint">位置：{{ parentPath(dialog.entry?.path ?? '') || (dialog.entry ? '/' : path || '/') }}</p>
+          <p id="operation-hint" class="form-hint">位置：/{{ dialog.directory }}</p>
           <p v-if="dialog.error" class="notice notice-error" role="alert">{{ dialog.error }}</p>
         </form>
       </template>

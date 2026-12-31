@@ -19,6 +19,7 @@ export function useDirectoryListing(
   const filter = ref('')
   const sort = ref<{ key: ListSort; descending: boolean }>({ key: 'name', descending: false })
   const total = ref(0)
+  const skippedPaths = ref(0)
   const nextCursor = ref<string | null>(null)
   const loadingMore = ref(false)
   const loadMoreError = ref<'retry' | 'expired'>()
@@ -32,6 +33,7 @@ export function useDirectoryListing(
   let moreRequest: Promise<boolean> | undefined
   let filterTimer: ReturnType<typeof setTimeout> | undefined
   let navigating = false
+  let refreshPending = false
   let lastStorageRefresh = 0
   let pageOptions: ListOptions = {}
 
@@ -48,6 +50,7 @@ export function useDirectoryListing(
 
   function invalidate() {
     cancelRequests()
+    refreshPending = false
     storageSequence++
   }
 
@@ -60,6 +63,7 @@ export function useDirectoryListing(
     listError.value = ''
     filter.value = ''
     total.value = 0
+    skippedPaths.value = 0
     nextCursor.value = null
     loadMoreError.value = undefined
     lastStorageRefresh = 0
@@ -87,12 +91,14 @@ export function useDirectoryListing(
     entries.value = []
     filter.value = ''
     total.value = 0
+    skippedPaths.value = 0
     nextCursor.value = null
     loadMoreError.value = undefined
   }
 
   function acceptPage(page: ListingPage) {
     nextCursor.value = page.nextCursor ?? null
+    skippedPaths.value = page.skippedPaths ?? 0
     total.value = page.total ?? entries.value.length
     loadMoreError.value = undefined
   }
@@ -114,6 +120,7 @@ export function useDirectoryListing(
     }
     controller = new AbortController()
     if (!deferDirectory) {
+      refreshPending = false
       selectDirectory(next)
       listError.value = ''
     }
@@ -121,19 +128,26 @@ export function useDirectoryListing(
     try {
       const page = await api.list(next, nearest, controller.signal, options)
       if (!isCurrent()) return
+      if (nearest && next !== page.directory.path) flash('已打开最近的父目录。')
       if (deferDirectory) {
+        if (refreshPending && page.directory.path === path.value) {
+          await load()
+          return
+        }
+        refreshPending = false
         selectDirectory(page.directory.path)
         filter.value = options.filter ?? ''
       }
-      if (nearest && next !== page.directory.path) flash('已打开最近的父目录。')
       pageOptions = options
       listError.value = ''
       entries.value = page.entries
       acceptPage(page)
     } catch (reason) {
       if (!isCurrent()) return
-      if (deferDirectory) flash(messageOf(reason), true)
-      else listError.value = messageOf(reason)
+      if (deferDirectory) {
+        flash(messageOf(reason), true)
+        if (refreshPending) await load()
+      } else listError.value = messageOf(reason)
     } finally {
       if (isCurrent()) {
         loading.value = false
@@ -200,6 +214,7 @@ export function useDirectoryListing(
     listError.value = ''
     entries.value = []
     total.value = 0
+    skippedPaths.value = 0
     nextCursor.value = null
     loadMoreError.value = undefined
     filterTimer = setTimeout(() => {
@@ -214,7 +229,9 @@ export function useDirectoryListing(
   }
 
   function refresh() {
-    if (!navigating) void load()
+    // Defer the refresh until we know whether navigation leaves this directory.
+    if (navigating) refreshPending = true
+    else void load()
   }
 
   function navigate(input: string) {
@@ -226,7 +243,7 @@ export function useDirectoryListing(
   }
 
   return {
-    path, entries, storage, loading, loadingMore, loadMoreError, listError, filter, sort, total, nextCursor, crumbs,
+    path, entries, storage, loading, loadingMore, loadMoreError, listError, filter, sort, total, skippedPaths, nextCursor, crumbs,
     load, loadMore, loadAll, loadStorage, refresh, navigate, setFilter, changeSort, reset, invalidate,
   }
 }

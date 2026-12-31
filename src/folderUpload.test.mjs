@@ -8,14 +8,16 @@ function record(overrides = {}) {
   const calls = []
   const progress = []
   const failures = []
+  const skipped = []
   const handlers = {
     create: async path => { calls.push(['directory', path]); await overrides.create?.(path) },
     upload: async (path, file) => { calls.push(['file', path]); await overrides.upload?.(path, file) },
     active: overrides.active ?? (() => true),
     progress: current => progress.push(current),
+    skipped: path => skipped.push(path),
     failure: (path, error) => failures.push([path, error.message]),
   }
-  return { handlers, calls, progress, failures }
+  return { handlers, calls, progress, failures, skipped }
 }
 
 test('folder uploads create each parent first and keep the original relative paths', async () => {
@@ -53,15 +55,16 @@ test('invalid relative paths and file/directory collisions are rejected before w
 })
 
 test('a top-level directory conflict stops the batch without merging', async () => {
-  const { handlers, calls, failures } = record({ create: () => { throw new Error('目标已存在') } })
+  const { handlers, calls, failures, skipped } = record({ create: () => { throw new Error('目标已存在') } })
   const files = ['相册/旅行/封面.jpg', '相册/说明.txt'].map(fileAt)
   assert.deepEqual(await uploadFolderContents('', files, handlers), { created: 0, uploaded: 0 })
   assert.deepEqual(calls, [['directory', '相册']])
   assert.deepEqual(failures, [['相册', '目标已存在']])
+  assert.deepEqual(skipped, ['相册/旅行', '相册/旅行/封面.jpg', '相册/说明.txt'])
 })
 
 test('a failed subdirectory skips its descendants and unrelated files continue', async () => {
-  const { handlers, calls, failures } = record({
+  const { handlers, calls, failures, skipped } = record({
     create: path => { if (path === 'root/blocked') throw new Error('禁止创建') },
     upload: path => { if (path === 'root/open/fail') throw new Error('上传失败') },
   })
@@ -71,20 +74,22 @@ test('a failed subdirectory skips its descendants and unrelated files continue',
     ['directory', 'root'], ['directory', 'root/blocked'], ['directory', 'root/open'],
     ['file', 'root/open/fail'], ['file', 'root/open/ok'],
   ])
+  assert.deepEqual(skipped, ['root/blocked/child', 'root/blocked/child/file'])
   assert.deepEqual(failures, [
-    ['root/blocked', '禁止创建'], ['root/blocked/child/file', '父文件夹创建失败，未上传此文件。'],
+    ['root/blocked', '禁止创建'],
     ['root/open/fail', '上传失败'],
   ])
 })
 
 test('the folder queue stops issuing requests when the session changes', async () => {
   let active = true
-  const { handlers, calls, failures } = record({
+  const { handlers, calls, failures, skipped } = record({
     active: () => active,
     upload: () => { active = false; throw new Error('会话失效') },
   })
   const files = ['root/one', 'root/two'].map(fileAt)
   assert.deepEqual(await uploadFolderContents('', files, handlers), { created: 1, uploaded: 0 })
   assert.deepEqual(calls, [['directory', 'root'], ['file', 'root/one']])
+  assert.deepEqual(skipped, ['root/two'])
   assert.deepEqual(failures, [])
 })

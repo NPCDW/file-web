@@ -76,6 +76,22 @@ test('invalidating the session while a request is pending prevents any later req
   assert.deepEqual(called, ['origin/first'])
 })
 
+test('completed copies replace preflight estimates in later progress updates', async () => {
+  const progress = []
+  await runBatch(entries, {
+    active: () => true,
+    weight: () => 3,
+    progress: update => progress.push(update),
+    execute: async (item, report) => {
+      if (item.name === 'second') report(5)
+      return { path: item.name, itemCount: item.name === 'first' ? 2 : 5 }
+    },
+  })
+  assert.deepEqual(progress[1], { name: 'second', done: 2, total: 8, copied: 2 })
+  assert.deepEqual(progress[2], { name: 'second', done: 2, total: 10, copied: 7 })
+  assert.deepEqual(progress[3], { name: 'third', done: 7, total: 10, copied: 7 })
+})
+
 test('weighted copy progress reports committed items and leaves a failed directory uncounted', async () => {
   const progress = []
   const result = await runBatch(entries.slice(0, 2), {

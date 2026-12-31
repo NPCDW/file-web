@@ -39,7 +39,8 @@ export function useFileOperations(options: {
       if (entry) startTransfer(mode, [entry], false)
       return
     }
-    dialog.value = reactive<OperationForm>({ kind: 'operation', mode, entry, pending: false, error: '', value: mode === 'rename' ? entry?.name ?? '' : '' })
+    const directory = entry ? parentPath(entry.path) : path.value
+    dialog.value = reactive<OperationForm>({ kind: 'operation', mode, directory, entry, pending: false, error: '', value: mode === 'rename' ? entry?.name ?? '' : '' })
   }
 
   async function submitOperation() {
@@ -50,7 +51,7 @@ export function useFileOperations(options: {
     panel.error = validateName(value)
     if (panel.error) return
     const entry = panel.entry
-    const destination = joinPath(entry ? parentPath(entry.path) : path.value, value)
+    const destination = joinPath(panel.directory, value)
     if (entry && destination === entry.path) { panel.error = '请输入不同于原位置的名称或路径。'; return }
     panel.pending = true
     try {
@@ -244,8 +245,9 @@ export function useFileOperations(options: {
   function openTransferTarget() {
     const panel = dialog.value
     if (panel?.kind !== 'transfer' || !panel.outcomes || panel.pending) return
-    dialog.value = null
-    void load(panel.target, false, true)
+    // Start navigation first so closeDialog's refresh waits for its outcome.
+    if (panel.target !== path.value) void load(panel.target, false, true)
+    closeDialog()
   }
 
   return {
