@@ -107,7 +107,7 @@ export function useVirtualList<T extends { path: string }>(
     await focusIndex(Math.max(0, Math.min(index, items().length - 1)), action)
   }
 
-  watch([surface, layout, () => items().length, () => items().map(item => item.path).join('\0')], measure, { flush: 'post' })
+  watch([surface, layout, items, () => items().length], measure, { flush: 'post' })
   watch(surface, (element, _, onCleanup) => {
     if (!element) return
     const observer = new ResizeObserver(scheduleMeasure)

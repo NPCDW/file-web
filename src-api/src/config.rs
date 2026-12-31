@@ -281,8 +281,8 @@ pub(crate) struct ConfigStore {
     env: Overrides,
     cookie_name: String,
     running: Runtime,
+    // Serializes the complete read/modify/write transaction and stores the last valid YAML.
     saved: Mutex<Config>,
-    transaction: Mutex<()>,
 }
 
 impl ConfigStore {
@@ -326,8 +326,7 @@ impl ConfigStore {
                 env,
                 cookie_name: session_cookie_name,
                 running,
-                saved: Mutex::new(saved.clone()),
-                transaction: Mutex::new(()),
+                saved: Mutex::new(saved),
             },
             settings,
             bind,
@@ -339,33 +338,29 @@ impl ConfigStore {
     }
 
     pub fn view(&self) -> Result<SettingsView> {
-        let _guard = self.transaction.lock().map_err(|_| Error::internal())?;
-        let (saved, read_error) = match read_config(&self.path) {
-            Ok(saved) => (saved, None),
-            Err(error) => (
-                self.saved
-                    .lock()
-                    .map(|saved| saved.clone())
-                    .unwrap_or_default(),
-                Some(error),
-            ),
-        };
-        let mut view = self.describe(saved)?;
-        if read_error.is_some() {
+        let mut cached = self.saved.lock().map_err(|_| Error::internal())?;
+        if let Ok(saved) = read_config(&self.path) {
+            let view = self.describe(saved.clone())?;
+            if view.config_error.is_none() {
+                *cached = saved;
+            }
+            Ok(view)
+        } else {
+            let mut view = self.describe(cached.clone())?;
             view.config_error = Some("配置文件无法读取或解析，正在使用上次有效配置".into());
             view.pending_restart = true;
+            Ok(view)
         }
-        Ok(view)
     }
 
     pub fn update(&self, patch: SettingsPatch) -> Result<SettingsView> {
-        let _guard = self.transaction.lock().map_err(|_| Error::internal())?;
-        let mut saved = read_config(&self.path).unwrap_or_else(|_| {
-            self.saved
-                .lock()
-                .map(|saved| saved.clone())
-                .unwrap_or_default()
-        });
+        let mut cached = self.saved.lock().map_err(|_| Error::internal())?;
+        let bytes = read_config_bytes(&self.path)
+            .map_err(|_| Error::conflict("无法读取当前配置文件，请检查后重试"))?;
+        let (mut saved, repair) = match parse_config(&bytes) {
+            Ok(saved) => (saved, false),
+            Err(_) => (cached.clone(), true),
+        };
         let previous = saved.clone();
         let startup_changed = patch.bind.is_some()
             || patch.root.is_some()
@@ -383,7 +378,14 @@ impl ConfigStore {
             Err(_) if !startup_changed => self.describe(saved.clone())?,
             Err(message) => return Err(Error(StatusCode::BAD_REQUEST, message)),
         };
-        if saved != previous {
+        if repair {
+            let backup = self
+                .path
+                .with_file_name(format!("config.invalid-{}.yml", random_id()?));
+            write_config_bytes(&backup, &bytes, true)
+                .map_err(|_| Error::conflict("无法备份损坏的配置文件"))?;
+        }
+        if repair || saved != previous {
             write_config(&self.path, &saved, false).map_err(|err| {
                 if err.kind() == io::ErrorKind::InvalidInput {
                     Error(StatusCode::BAD_REQUEST, "配置文件超过大小限制")
@@ -391,7 +393,9 @@ impl ConfigStore {
                     Error(StatusCode::INTERNAL_SERVER_ERROR, "无法写入配置文件")
                 }
             })?;
-            *self.saved.lock().map_err(|_| Error::internal())? = saved.clone();
+        }
+        if view.config_error.is_none() {
+            *cached = saved;
         }
         Ok(view)
     }
@@ -553,6 +557,10 @@ fn optional_env(name: &str) -> io::Result<Option<String>> {
 }
 
 fn read_config(path: &Path) -> io::Result<Config> {
+    parse_config(&read_config_bytes(path)?)
+}
+
+fn read_config_bytes(path: &Path) -> io::Result<Vec<u8>> {
     let flags = (OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32;
     let file = OpenOptions::new()
         .read(true)
@@ -566,7 +574,11 @@ fn read_config(path: &Path) -> io::Result<Config> {
     if bytes.len() as u64 > CONFIG_LIMIT {
         return Err(invalid("配置文件超过大小限制"));
     }
-    serde_yaml_ng::from_slice(&bytes).map_err(|err| {
+    Ok(bytes)
+}
+
+fn parse_config(bytes: &[u8]) -> io::Result<Config> {
+    serde_yaml_ng::from_slice(bytes).map_err(|err| {
         let location = err.location().map_or_else(String::new, |loc| {
             format!("（第 {} 行，第 {} 列）", loc.line(), loc.column())
         });
@@ -579,8 +591,12 @@ fn write_config(path: &Path, saved: &Config, new: bool) -> io::Result<()> {
     if yaml.len() as u64 > CONFIG_LIMIT {
         return Err(invalid("配置文件超过大小限制"));
     }
+    write_config_bytes(path, yaml.as_bytes(), new)
+}
+
+fn write_config_bytes(path: &Path, bytes: &[u8], new: bool) -> io::Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(path.parent().expect("config directory"))?;
-    file.write_all(yaml.as_bytes())?;
+    file.write_all(bytes)?;
     file.as_file().sync_all()?;
     if new {
         file.persist_noclobber(path)?;

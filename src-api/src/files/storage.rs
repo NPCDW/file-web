@@ -32,10 +32,29 @@ pub(crate) struct Storage {
 impl Files {
     pub fn storage(&self) -> Result<Storage> {
         // Resolve the pinned root's current location, including after a rename.
-        let root_path = std::fs::read_link(format!("/proc/self/fd/{}", self.root.as_raw_fd()))
-            .unwrap_or_default();
+        let root_path = self.root_path().unwrap_or_default();
         let mountinfo = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
         self.storage_for_mounts(&root_path, &mountinfo)
+    }
+
+    fn root_path(&self) -> std::io::Result<std::path::PathBuf> {
+        std::fs::read_link(format!("/proc/self/fd/{}", self.root.as_raw_fd()))
+    }
+
+    pub(super) fn visit_mounts(&self, mut visit: impl FnMut(&rustix::fd::OwnedFd)) {
+        visit(&self.root);
+        let (Ok(root), Ok(info)) = (self.root_path(), std::fs::read("/proc/self/mountinfo")) else {
+            return;
+        };
+        // Bind mounts may have the same device number. Check the visible mount ID
+        // after reopening the path, including when mounts are stacked or detached.
+        for mount in mounts(&root, &info) {
+            if let Ok((dir, _)) = self.resolve_directory(&mount.path, false, |_| Ok(()))
+                && super::move_source::mount_id(&dir).is_ok_and(|id| id == mount.id)
+            {
+                visit(&dir);
+            }
+        }
     }
 
     fn storage_for_mounts(&self, root_path: &Path, mountinfo: impl AsRef<[u8]>) -> Result<Storage> {
@@ -71,13 +90,26 @@ impl Files {
 }
 
 fn mount_paths(root: &Path, mountinfo: impl AsRef<[u8]>) -> BTreeMap<String, fs::Dev> {
-    if !root.is_absolute() {
-        return BTreeMap::new();
-    }
+    mounts(root, mountinfo.as_ref())
+        .filter(|mount| mount.physical)
+        .map(|mount| (mount.path, mount.device))
+        .collect()
+}
+
+struct Mount {
+    id: u64,
+    path: String,
+    device: fs::Dev,
+    physical: bool,
+}
+
+fn mounts<'a>(root: &'a Path, mountinfo: &'a [u8]) -> impl Iterator<Item = Mount> + 'a {
     mountinfo
-        .as_ref()
         .split(|byte| *byte == b'\n')
-        .filter_map(|line| {
+        .filter_map(move |line| {
+            if !root.is_absolute() {
+                return None;
+            }
             let separator = line.windows(3).position(|window| window == b" - ")?;
             let (mount_fields, filesystem_fields) = line.split_at(separator);
             let filesystem_fields = &filesystem_fields[3..];
@@ -85,6 +117,7 @@ fn mount_paths(root: &Path, mountinfo: impl AsRef<[u8]>) -> BTreeMap<String, fs:
                 .split(|byte| byte.is_ascii_whitespace())
                 .filter(|field| !field.is_empty())
                 .collect();
+            let id = std::str::from_utf8(fields.first()?).ok()?.parse().ok()?;
             let device = *fields.get(2)?;
             let colon = device.iter().position(|byte| *byte == b':')?;
             let (major, minor) = device.split_at(colon);
@@ -101,15 +134,17 @@ fn mount_paths(root: &Path, mountinfo: impl AsRef<[u8]>) -> BTreeMap<String, fs:
                 .split(|byte| byte.is_ascii_whitespace())
                 .filter(|field| !field.is_empty())
                 .collect();
-            let source = std::str::from_utf8(filesystem_fields.get(1)?).ok()?;
-            if !is_physical_block_device(source) {
-                return None;
-            }
+            let physical =
+                std::str::from_utf8(filesystem_fields.get(1)?).is_ok_and(is_physical_block_device);
             let path = Path::new(&mount).strip_prefix(root).ok()?.to_str()?;
             validate_path(path, false).ok()?;
-            Some((path.to_owned(), fs::makedev(major, minor)))
+            Some(Mount {
+                id,
+                path: path.to_owned(),
+                device: fs::makedev(major, minor),
+                physical,
+            })
         })
-        .collect()
 }
 
 fn is_physical_block_device(source: &str) -> bool {
@@ -117,14 +152,10 @@ fn is_physical_block_device(source: &str) -> bool {
         return false;
     };
     let device_name = device.split('/').next().unwrap_or_default();
-    if device_name == "fuse"
+    !(device_name == "fuse"
         || device_name.starts_with("loop")
         || device_name.starts_with("ram")
-        || device_name.starts_with("zram")
-    {
-        return false;
-    }
-    true
+        || device_name.starts_with("zram"))
 }
 
 fn storage_from_statvfs(stat: &fs::StatVfs) -> StorageCapacity {

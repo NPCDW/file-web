@@ -74,6 +74,7 @@ struct Snapshot {
     directory: Entry,
     identity: (u64, u64, i64, i64, u64, i64, u64),
     next_offset: usize,
+    last_page: Option<(usize, usize)>,
     entries: Vec<Entry>,
     bytes: usize,
     accessed: Instant,
@@ -81,8 +82,8 @@ struct Snapshot {
 
 fn identity(stat: &Stat) -> (u64, u64, i64, i64, u64, i64, u64) {
     (
-        stat.st_dev as u64,
-        stat.st_ino as u64,
+        stat.st_dev,
+        stat.st_ino,
         stat.st_size,
         stat.st_mtime,
         stat.st_mtime_nsec,
@@ -165,7 +166,7 @@ impl Files {
             }
             if path != snapshot.directory.path
                 || order != snapshot.order
-                || start != snapshot.next_offset
+                || (start != snapshot.next_offset && snapshot.last_page != Some((start, limit)))
                 || start >= snapshot.entries.len()
             {
                 return Err(Error::listing_query());
@@ -179,6 +180,8 @@ impl Files {
             }
             let mut snapshot = snapshots.remove(index).expect("snapshot exists");
             let page = snapshot.page(start, limit);
+            // A lost GET response can be requested again, including the final page.
+            snapshot.last_page = Some((start, limit));
             snapshot.next_offset = (start + limit).min(snapshot.entries.len());
             snapshot.accessed = Instant::now();
             snapshots.push_back(snapshot);
@@ -241,23 +244,11 @@ impl Files {
                 ListSort::Size => left.size.cmp(&right.size).then(by_name),
                 ListSort::Date => left.modified_at.cmp(&right.modified_at).then(by_name),
             };
-            if !order.descending {
-                return comparison;
+            if order.descending {
+                comparison.reverse()
+            } else {
+                comparison
             }
-            let descending = match order.sort {
-                ListSort::Name => by_name.reverse(),
-                ListSort::Type => super::entry_type_name(left)
-                    .cmp(super::entry_type_name(right))
-                    .reverse()
-                    .then(by_name.reverse()),
-                ListSort::Size => left.size.cmp(&right.size).reverse().then(by_name.reverse()),
-                ListSort::Date => left
-                    .modified_at
-                    .cmp(&right.modified_at)
-                    .reverse()
-                    .then(by_name.reverse()),
-            };
-            descending
         });
         let total = entries.len();
         if total <= limit {
@@ -275,6 +266,7 @@ impl Files {
             directory,
             identity: identity(&stat),
             next_offset: limit,
+            last_page: None,
             bytes: string_bytes + entries.capacity() * size_of::<Entry>(),
             entries,
             accessed: Instant::now(),

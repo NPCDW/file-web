@@ -1,32 +1,35 @@
 export type ModelChange = { rangeOffset: number; rangeLength: number; text: string }
 
-function sourceOffset(source: string, model: string, offset: number) {
-  const prefix = model.slice(0, offset)
-  const lineNumber = prefix.match(/\n/g)?.length ?? 0
-  const column = offset - prefix.lastIndexOf('\n') - 1
-  let sourceStart = 0
+export function applyEditorChanges(source: string, model: string, changes: readonly ModelChange[], eol: string, hasBom = source.startsWith('\uFEFF')) {
+  // Monaco omits the original BOM and normalizes all line separators.
+  const separators = /\r\n?|\n/g
+  let sourceStart = hasBom ? 1 : 0
   let modelStart = 0
-
-  for (let line = 0; line < lineNumber; line++) {
-    const modelEnd = model.indexOf('\n', modelStart)
-    const sourceEnd = source.indexOf('\n', sourceStart)
-    if (modelEnd < 0 || sourceEnd < 0) return source.length
-    modelStart = modelEnd + 1
-    sourceStart = sourceEnd + 1
+  let nextLine = model.indexOf('\n')
+  function sourceOffset(offset: number) {
+    while (nextLine >= 0 && nextLine < offset) {
+      if (!separators.exec(source)) throw new Error('编辑器行号与原文不一致')
+      sourceStart = separators.lastIndex
+      modelStart = nextLine + 1
+      nextLine = model.indexOf('\n', modelStart)
+    }
+    return sourceStart + offset - modelStart
   }
-
-  return Math.min(source.length, sourceStart + column)
-}
-
-export function applyEditorChanges(source: string, model: string, changes: readonly ModelChange[], eol: string) {
-  const edits = changes.map(change => ({
-    start: sourceOffset(source, model, change.rangeOffset),
-    end: sourceOffset(source, model, change.rangeOffset + change.rangeLength),
-    text: change.text.replace(/\r\n|\r|\n/g, eol),
-  }))
-  let result = source
-  for (const edit of edits.sort((left, right) => right.start - left.start)) {
-    result = result.slice(0, edit.start) + edit.text + result.slice(edit.end)
+  const parts: string[] = []
+  function append(text: string) {
+    if (!text) return
+    // A lone CR and a separate LF must still represent two lines after a deletion.
+    if (text.startsWith('\n') && parts.at(-1)?.endsWith('\r')) parts.push('\n')
+    parts.push(text)
   }
-  return result
+  let cursor = 0
+  // Monaco applies edits from the end, including successive inserts at the same offset.
+  const ordered = [...changes].sort((a, b) => b.rangeOffset - a.rangeOffset || b.rangeLength - a.rangeLength).reverse()
+  for (const change of ordered) {
+    append(source.slice(cursor, sourceOffset(change.rangeOffset)))
+    append(change.text.replace(/\r\n?|\n/g, eol))
+    cursor = sourceOffset(change.rangeOffset + change.rangeLength)
+  }
+  append(source.slice(cursor))
+  return parts.join('')
 }

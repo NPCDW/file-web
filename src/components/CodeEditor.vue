@@ -37,6 +37,7 @@ const languageContributions: Record<string, () => Promise<unknown>> = {
   typescript: () => import('monaco-editor/esm/vs/language/typescript/monaco.contribution'),
 }
 const mode = ref<string | null>(null)
+const languageError = ref('')
 const language = computed(() => resolveEditorLanguage(mode.value, detectedLanguage.value ?? 'plaintext'))
 let instance: MonacoTypes.editor.IStandaloneCodeEditor | undefined
 let model: MonacoTypes.editor.ITextModel | undefined
@@ -69,6 +70,7 @@ onMounted(() => {
   if (!host.value) return
   try {
     sourceText = props.modelValue
+    const hasBom = sourceText.startsWith('\uFEFF')
     model = monaco.editor.createModel(props.modelValue, 'plaintext', monaco.Uri.from({ scheme: 'inmemory', path: '/' + props.path }))
     modelText = model.getValue()
     instance = monaco.editor.create(host.value, {
@@ -88,7 +90,7 @@ onMounted(() => {
     change = model.onDidChangeContent(event => {
       if (!model) return
       const before = modelText
-      sourceText = applyEditorChanges(sourceText, before, event.changes, model.getEOL())
+      sourceText = applyEditorChanges(sourceText, before, event.changes, model.getEOL(), hasBom)
       modelText = model.getValue()
       emit('update:modelValue', sourceText)
     })
@@ -99,12 +101,19 @@ onMounted(() => {
   }
 })
 
-watch(language, id => {
+watch(language, async (id, _, onCleanup) => {
+  languageError.value = ''
   const target = model
   if (!target || id === target.getLanguageId()) return
-  void loadLanguage(id).then(() => {
-    if (model === target && id !== target.getLanguageId()) monaco.editor.setModelLanguage(target, id)
-  })
+  let cancelled = false
+  onCleanup(() => { cancelled = true })
+  const current = () => !cancelled && !target.isDisposed() && language.value === id
+  try {
+    await loadLanguage(id)
+    if (current()) monaco.editor.setModelLanguage(target, id)
+  } catch {
+    if (current()) languageError.value = '语言模式加载失败，请重新选择语言。'
+  }
 })
 watch(() => props.dark, dark => { if (instance) monaco.editor.setTheme(editorTheme(dark)) })
 watch(() => props.readonly, readOnly => instance?.updateOptions({ readOnly: readOnly ?? false }))
@@ -113,5 +122,6 @@ onBeforeUnmount(() => { change?.dispose(); instance?.dispose(); model?.dispose()
 
 <template>
   <EditorLanguagePicker v-if="detectedLanguage !== null" v-model="mode" :detected-language="detectedLanguage" :languages="languages" />
+  <p v-if="languageError" class="notice notice-error" role="alert">{{ languageError }}</p>
   <div ref="host" class="code-editor" />
 </template>

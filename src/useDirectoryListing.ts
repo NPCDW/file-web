@@ -1,4 +1,4 @@
-import { computed, ref, shallowRef } from 'vue'
+import { computed, ref, shallowRef, triggerRef } from 'vue'
 import { api, ApiError, messageOf } from './api.ts'
 import type { Entry, ListingPage, ListOptions, ListSort, StorageInfo } from './api.ts'
 import { joinPath, navigationPath } from './files.ts'
@@ -158,12 +158,14 @@ export function useDirectoryListing(
     loadMoreError.value = undefined
     const result = api.list(path.value, false, request.signal, { ...pageOptions, cursor }).then(page => {
       if (!isCurrent()) return false
-      entries.value = [...entries.value, ...page.entries]
+      // A new snapshot replaces the array. Continuations only append to it.
+      entries.value.push(...page.entries)
+      triggerRef(entries)
       acceptPage(page)
       return true
     }).catch(reason => {
       if (isCurrent()) {
-        loadMoreError.value = reason instanceof ApiError && reason.status === 409 ? 'expired' : 'retry'
+        loadMoreError.value = reason instanceof ApiError && [400, 409].includes(reason.status) ? 'expired' : 'retry'
         flash(messageOf(reason), true)
       }
       return false

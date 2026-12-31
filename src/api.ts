@@ -58,6 +58,11 @@ export class ApiError extends Error {
   }
 }
 
+export function isUncertainResult(reason: unknown) {
+  return reason instanceof ApiError
+    && ([0, 408, 502, 504].includes(reason.status) || (reason.status >= 200 && reason.status < 300))
+}
+
 let authEpoch = 0
 let onUnauthorized: (() => void) | undefined
 export function setUnauthorizedHandler(handler?: () => void) { onUnauthorized = handler }

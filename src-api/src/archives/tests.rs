@@ -74,6 +74,15 @@ async fn admission_and_idle_expiration_reclaim_job_slots_and_staging() {
         archives.submit(owner.into(), files.clone(), request(path, Format::Zip))
     };
     let first = submit("first", "a.txt").unwrap();
+    let mut retry = request("a.txt", Format::Zip);
+    retry.request_id = Some(first.id.clone());
+    assert_eq!(
+        archives
+            .submit("first".into(), files.clone(), retry)
+            .unwrap()
+            .id,
+        first.id
+    );
     assert!(matches!(
         archives.status("first", &first.id),
         Ok(Status::Preparing)

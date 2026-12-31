@@ -7,18 +7,28 @@ export function useWorkspaceSelection(
 ) {
   const paths = shallowRef<ReadonlySet<string>>(new Set())
   const knownEntries = new Map<string, Entry>()
-  const availableEntries = computed(() => new Map(visible().map(entry => [entry.path, entry])))
+  const positions = new Map<string, number>()
+  function entryFor(path: string) {
+    const entries = visible()
+    const index = positions.get(path)
+    return index === undefined ? undefined : entries[index]
+  }
   const selectingAll = shallowRef(false)
   let selectionRevision = 0
   const selectedEntries = computed(() => {
     if (!paths.value.size) return []
-    const result = visible().filter(entry => paths.value.has(entry.path))
-    const included = new Set(result.map(entry => entry.path))
+    const entries = visible()
+    const indices: number[] = []
+    const pending: Entry[] = []
     for (const path of paths.value) {
-      const entry = knownEntries.get(path)
-      if (entry && !included.has(path)) result.push(entry)
+      const index = positions.get(path)
+      if (index !== undefined) indices.push(index)
+      else {
+        const entry = knownEntries.get(path)
+        if (entry) pending.push(entry)
+      }
     }
-    return result
+    return indices.sort((a, b) => a - b).map(index => entries[index]).concat(pending)
   })
   const selectedCount = computed(() => paths.value.size)
   const allSelected = computed(() => complete() && selectedCount.value > 0 && selectedCount.value === totalCount())
@@ -31,16 +41,25 @@ export function useWorkspaceSelection(
     if (paths.value.size) paths.value = new Set()
   }
 
-  watch([visible, directory, valid, complete], ([entries, nextDirectory, isValid, isComplete], [, previousDirectory]) => {
+  watch([visible, () => visible().length], ([entries, length], [previous, previousLength = 0]) => {
+    const append = previous === entries && previousLength <= length
+    if (!append) positions.clear()
+    for (let index = append ? previousLength : 0; index < length; index++) {
+      const entry = entries[index]
+      positions.set(entry.path, index)
+      if (paths.value.has(entry.path)) knownEntries.set(entry.path, entry)
+    }
+  }, { flush: 'sync', immediate: true })
+
+  watch([visible, directory, valid, complete], ([, nextDirectory, isValid, isComplete], [, previousDirectory]) => {
     if (nextDirectory !== previousDirectory || !isValid) return clearSelection()
     const current = paths.value
     if (!current.size) return
-    for (const entry of entries) if (current.has(entry.path)) knownEntries.set(entry.path, entry)
     if (isComplete) {
-      const kept = [...current].filter(path => availableEntries.value.has(path))
+      const kept = [...current].filter(path => positions.has(path))
       if (!kept.length) return clearSelection()
       if (kept.length !== current.size) {
-        for (const path of current) if (!availableEntries.value.has(path)) knownEntries.delete(path)
+        for (const path of current) if (!positions.has(path)) knownEntries.delete(path)
         paths.value = new Set(kept)
       }
     }
@@ -48,7 +67,7 @@ export function useWorkspaceSelection(
 
   function toggleSelection(path: string, checked: boolean) {
     if (!valid()) return
-    const entry = availableEntries.value.get(path)
+    const entry = entryFor(path)
     if (checked && !entry) return
     const next = new Set(paths.value)
     if (checked && entry) {
@@ -66,7 +85,7 @@ export function useWorkspaceSelection(
     if (!valid()) return
     const next = new Set<string>()
     for (const path of nextPaths) {
-      const entry = availableEntries.value.get(path) ?? knownEntries.get(path)
+      const entry = entryFor(path) ?? knownEntries.get(path)
       if (entry) {
         knownEntries.set(path, entry)
         next.add(path)
@@ -79,7 +98,7 @@ export function useWorkspaceSelection(
 
   function selectVisible(checked: boolean) {
     if (!checked) return clearSelection()
-    if (valid()) replaceSelection(availableEntries.value.keys())
+    if (valid()) replaceSelection(positions.keys())
   }
 
   async function selectAll(loadAll: (isCurrent: () => boolean) => Promise<boolean>) {
@@ -96,5 +115,5 @@ export function useWorkspaceSelection(
     }
   }
 
-  return { selectAll, selectingAll, selectedEntries, selectedCount, allSelected, someSelected, isSelected: (path: string) => paths.value.has(path), toggleSelection, replaceSelection, selectVisible, clearSelection }
+  return { entryFor, selectAll, selectingAll, selectedEntries, selectedCount, allSelected, someSelected, isSelected: (path: string) => paths.value.has(path), toggleSelection, replaceSelection, selectVisible, clearSelection }
 }

@@ -1,5 +1,5 @@
 import { reactive, ref, shallowRef } from 'vue'
-import { api, ApiError, archiveDownloadUrl, messageOf } from './api.ts'
+import { api, ApiError, archiveDownloadUrl, isUncertainResult, messageOf } from './api.ts'
 import type { Ref } from 'vue'
 import type { Entry } from './api.ts'
 import type { ArchiveForm, DialogRef } from './workspaceDialog.ts'
@@ -27,11 +27,6 @@ function waitForPoll(signal: AbortSignal) {
     }
     signal.addEventListener('abort', finish, { once: true })
   })
-}
-
-function uncertain(reason: unknown) {
-  return reason instanceof ApiError
-    && (reason.status === 0 || [408, 502, 504].includes(reason.status) || (reason.status >= 200 && reason.status < 300))
 }
 
 export function useArchive(active: () => boolean, revision: () => number, flash: (message: string) => void) {
@@ -78,7 +73,7 @@ export function useArchive(active: () => boolean, revision: () => number, flash:
           if (created?.id !== id) throw new Error('文件服务未返回有效的任务编号。')
           submitted = true
         } catch (reason) {
-          if (!uncertain(reason)) throw reason
+          if (!isUncertainResult(reason)) throw reason
           await waitForPoll(signal)
         }
       }
@@ -89,7 +84,7 @@ export function useArchive(active: () => boolean, revision: () => number, flash:
         try {
           status = await api.archiveStatus(id, signal)
         } catch (reason) {
-          if (uncertain(reason)) continue
+          if (isUncertainResult(reason)) continue
           if (reason instanceof ApiError && reason.status === 404) {
             task.value = { format, state: 'expired' }
             return

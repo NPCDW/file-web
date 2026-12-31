@@ -1,6 +1,7 @@
 mod copy;
 mod listing;
 mod move_source;
+mod staging;
 mod storage;
 #[cfg(test)]
 mod transfer_tests;
@@ -8,6 +9,7 @@ mod transfer_tests;
 use copy::CopySnapshot;
 pub(crate) use listing::{ListQuery, Listing};
 use move_source::MoveSource;
+use staging::{Destination, Temp, same_directory};
 use std::collections::BTreeSet;
 use std::ffi::{CStr, CString};
 use std::fs::File;
@@ -37,6 +39,7 @@ const MAX_NAME: usize = 255;
 
 pub(crate) struct Files {
     root: OwnedFd,
+    temp_dir: String,
     listings: listing::Listings,
 }
 
@@ -210,43 +213,18 @@ pub(crate) struct TransferCheck {
 }
 
 impl Files {
+    #[cfg(test)]
     pub fn new(root: &Path) -> io::Result<Self> {
+        Self::for_instance(root, "test")
+    }
+
+    pub fn for_instance(root: &Path, instance: &str) -> io::Result<Self> {
         let root_fd = fs::open(root, dir_flags(), Mode::empty())?;
         Ok(Self {
             root: root_fd,
+            temp_dir: format!("{TEMP_PREFIX}{instance}"),
             listings: listing::Listings::default(),
         })
-    }
-
-    pub(crate) fn cleanup_temps(&self) {
-        let Ok(root) = rustix::io::dup(&self.root) else {
-            return;
-        };
-        let mut directories = vec![root];
-        while let Some(parent) = directories.pop() {
-            let Ok(dir) = fs::openat(&parent, c".", dir_flags(), Mode::empty()) else {
-                continue;
-            };
-            let Ok(items) = Dir::new(dir) else { continue };
-            for item in items.flatten() {
-                let name = item.file_name();
-                if is_dot(name) {
-                    continue;
-                }
-                if name.to_bytes().starts_with(TEMP_PREFIX.as_bytes()) {
-                    if let Ok(mount) = move_source::mount_id(&parent) {
-                        let _ = remove_at(&parent, name, MAX_DEPTH + 1, true, Some(mount));
-                    }
-                    continue;
-                }
-                let Ok((child, stat)) = pin_entry(&parent, name) else {
-                    continue;
-                };
-                if Kind::from(&stat) == Kind::Directory {
-                    directories.push(child);
-                }
-            }
-        }
     }
 
     // Each component is opened relative to a pinned directory, without following links.
@@ -352,9 +330,8 @@ impl Files {
                 "文本不能包含 NUL 字符",
             ));
         }
-        let (parent, name) = self.parent(path)?;
-        let access = OFlags::RDWR;
-        let (mut original, stat) = open_regular(&parent, &name, access)?;
+        let (to, name) = self.destination(path, None)?;
+        let (mut original, stat) = open_regular(&to.parent, &name, OFlags::RDWR)?;
         check_text(path, &stat, as_text)?;
         if file_version(&stat) != version {
             return Err(changed());
@@ -363,12 +340,16 @@ impl Files {
             // Validate the same pinned inode whose version we checked, not a fresh path lookup.
             read_validated_text(&original, version)?;
         }
-        let temp = Temp::new(parent, false)?;
+        let temp = Temp::new(&to, false)?;
         let mut file = temp.open_new()?;
         file.write_all(text.as_bytes())?;
         fs::fchmod(&file, Mode::from_bits_truncate(stat.st_mode & 0o777))?;
         file.sync_all()?;
-        let current = fs::statat(&temp.parent, &name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let (parent, _) = self.parent(path)?;
+        if !same_directory(&parent, &to.parent)? {
+            return Err(changed());
+        }
+        let current = fs::statat(&parent, &name, AtFlags::SYMLINK_NOFOLLOW)?;
         if file_version(&current) != version {
             return Err(changed());
         }
@@ -379,8 +360,8 @@ impl Files {
             backup
                 .take(MAX_TEXT as u64 + 1)
                 .read_to_end(&mut previous)?;
-            let current = fs::statat(&temp.parent, &name, AtFlags::SYMLINK_NOFOLLOW)
-                .map_err(|_| changed())?;
+            let current =
+                fs::statat(&parent, &name, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| changed())?;
             if previous.len() > MAX_TEXT
                 || file_version(&fs::fstat(&original)?) != version
                 || file_version(&current) != version
@@ -410,7 +391,7 @@ impl Files {
                 return Err(error.into());
             }
             let committed = fs::fstat(&original)?;
-            fs::fsync(&temp.parent)?;
+            fs::fsync(&parent)?;
             return Ok(SavedText {
                 entry: Entry::new(path, &committed),
                 version: file_version(&committed),
@@ -501,19 +482,16 @@ impl Files {
         let source_item = paths.source();
         let (temp, move_source, source_manifest) = match mode {
             TransferMode::Copy => {
-                let (temp, manifest) = CopySnapshot::stage(
-                    source_item,
-                    rustix::io::dup(&paths.to)?,
-                    source,
-                    copy_progress,
-                )?;
+                let (temp, manifest) =
+                    CopySnapshot::stage(source_item, &paths.to, source, copy_progress)?;
                 (Some(temp), None, Some(manifest))
             }
             TransferMode::Move
-                if move_source::mount_id(&paths.from)? != move_source::mount_id(&paths.to)? =>
+                if move_source::mount_id(&paths.from)?
+                    != move_source::mount_id(&paths.to.parent)? =>
             {
                 let tree = MoveSource::capture(source_item)?;
-                let temp = Temp::copy_from(source_item, rustix::io::dup(&paths.to)?, Some(&tree))?;
+                let temp = Temp::copy_from(source_item, &paths.to, Some(&tree))?;
                 (Some(temp), Some(tree), None)
             }
             TransferMode::Move => (None, None, None),
@@ -543,10 +521,8 @@ impl Files {
             source_manifest,
         } = prepared;
         let (from, _) = self.parent(&source_path)?;
-        let (to, new_name) = self.transfer_target(&destination, &paths.source_stat)?;
-        if !same_inode(&fs::fstat(&paths.from)?, &fs::fstat(&from)?)
-            || !same_inode(&fs::fstat(&paths.to)?, &fs::fstat(&to)?)
-        {
+        let (to, new_name) = self.destination(&destination, Some(&paths.source_stat))?;
+        if !same_directory(&paths.from, &from)? || !same_directory(&paths.to.parent, &to.parent)? {
             return Err(transfer_changed());
         }
         if mode == TransferMode::Move {
@@ -555,17 +531,13 @@ impl Files {
                 return Err(transfer_changed());
             }
         }
-        let target = stat_optional(&to, &new_name)?;
+        let target = stat_optional(&to.parent, &new_name)?;
         match (&paths.target, &target) {
             (Some(expected), Some(actual)) if move_source::same_version(expected, actual) => {}
             (None, None) => {}
             _ => return Err(transfer_changed()),
         }
         let conflict = paths.conflict();
-        let (changed_paths, item_count) = source_manifest.map_or((Vec::new(), 0), |manifest| {
-            let (paths, count) = manifest.changed_paths(paths.source(), &source_path);
-            (paths, count)
-        });
         let TransferPaths {
             from,
             old_name,
@@ -585,7 +557,7 @@ impl Files {
                 if !publication.publish(&new_name, None)? {
                     return Err(Errno::EXIST.into());
                 }
-                entry_at(&to, &new_name, &destination)?
+                entry_at(&to.parent, &new_name, &destination)?
             }
             Some(policy) => {
                 let conflict = conflict
@@ -600,29 +572,24 @@ impl Files {
                             &destination[..prefix_len],
                             renamed.to_str().map_err(|_| Error::internal())?
                         );
-                        entry_at(&to, &renamed, &path)?
+                        entry_at(&to.parent, &renamed, &path)?
                     }
                     (Overwrite, TransferConflict::File) => {
                         publication.publish(&new_name, target.as_ref())?;
-                        entry_at(&to, &new_name, &destination)?
+                        entry_at(&to.parent, &new_name, &destination)?
                     }
                     _ => return Err(Error::conflict("冲突策略已变化，请重新检查后重试")),
                 }
             }
         };
-        let cleanup = publication.move_source.take().map(|tree| MoveCleanup {
-            tree,
+        Ok(PublishedTransfer {
+            entry,
+            move_source: publication.move_source.take(),
+            source_manifest,
+            source_path,
             parent: from,
             name: old_name,
             stat: source_stat,
-        });
-        Ok(PublishedTransfer {
-            result: CopyResult {
-                entry,
-                item_count,
-                changed_paths,
-            },
-            cleanup,
         })
     }
 
@@ -644,8 +611,8 @@ impl Files {
         if kind == Kind::Directory && is_descendant(source, destination) {
             return Err(into_descendant());
         }
-        let (to, new_name) = self.transfer_target(destination, &source_stat)?;
-        let target = stat_optional(&to, &new_name)?;
+        let (to, new_name) = self.destination(destination, Some(&source_stat))?;
+        let target = stat_optional(&to.parent, &new_name)?;
         Ok(TransferPaths {
             from,
             old_name,
@@ -653,17 +620,6 @@ impl Files {
             to,
             new_name,
             target,
-        })
-    }
-
-    fn transfer_target(&self, destination: &str, source_stat: &Stat) -> Result<(OwnedFd, CString)> {
-        self.parent_with(destination, |dir| {
-            if Kind::from(source_stat) == Kind::Directory
-                && same_inode(source_stat, &fs::fstat(dir)?)
-            {
-                return Err(into_descendant());
-            }
-            Ok(())
         })
     }
 
@@ -681,18 +637,16 @@ impl Files {
     }
 
     pub fn start_upload(&self, path: &str) -> Result<(Temp, File)> {
-        let (parent, name) = self.parent(path)?;
-        ensure_vacant(&parent, &name)?;
-        let temp = Temp::new(parent, false)?;
+        let (to, name) = self.destination(path, None)?;
+        ensure_vacant(&to.parent, &name)?;
+        let temp = Temp::new(&to, false)?;
         let file = temp.open_new()?;
         Ok((temp, file))
     }
 
     pub fn finish_upload(&self, path: &str, temp: Temp) -> Result<Entry> {
         let (parent, name) = self.parent(path)?;
-        let registered = fs::fstat(&parent)?;
-        let staged = fs::fstat(&temp.parent)?;
-        if registered.st_dev != staged.st_dev || registered.st_ino != staged.st_ino {
+        if !same_directory(&parent, &temp.target)? {
             return Err(Error::conflict("上传期间目标目录已变化，请重试"));
         }
         temp.commit(&name, path)
@@ -703,7 +657,7 @@ struct TransferPaths {
     from: OwnedFd,
     old_name: CString,
     source_stat: Stat,
-    to: OwnedFd,
+    to: Destination,
     new_name: CString,
     target: Option<Stat>,
 }
@@ -720,12 +674,10 @@ pub(crate) struct PreparedTransfer {
 }
 
 pub(crate) struct PublishedTransfer {
-    result: CopyResult,
-    cleanup: Option<MoveCleanup>,
-}
-
-struct MoveCleanup {
-    tree: MoveSource,
+    entry: Entry,
+    move_source: Option<MoveSource>,
+    source_manifest: Option<CopySnapshot>,
+    source_path: String,
     parent: OwnedFd,
     name: CString,
     stat: Stat,
@@ -733,18 +685,28 @@ struct MoveCleanup {
 
 impl PublishedTransfer {
     pub(crate) fn finish(self) -> Result<CopyResult> {
-        if let Some(cleanup) = self.cleanup {
-            let source = TransferItem {
-                parent: &cleanup.parent,
-                name: &cleanup.name,
-                stat: &cleanup.stat,
-            };
-            cleanup.tree.remove(source).map_err(|_| {
+        let source = TransferItem {
+            parent: &self.parent,
+            name: &self.name,
+            stat: &self.stat,
+        };
+        if let Some(tree) = self.move_source {
+            tree.remove(source).map_err(|_| {
                 Error::conflict("目标副本已生成，但源项目未完全移除；请检查两端，不要重复移动")
             })?;
-            fs::fsync(&cleanup.parent)?;
+            fs::fsync(&self.parent)?;
         }
-        Ok(self.result)
+        // Ordinary copies only report changes. Scan the pinned source after publication
+        // so a large tree does not hold up unrelated writes.
+        let (changed_paths, item_count) =
+            self.source_manifest.map_or((Vec::new(), 0), |manifest| {
+                manifest.changed_paths(source, &self.source_path)
+            });
+        Ok(CopyResult {
+            entry: self.entry,
+            item_count,
+            changed_paths,
+        })
     }
 }
 
@@ -798,7 +760,7 @@ impl TransferItem<'_> {
 // A copy is fully staged once, then can retry publication to different vacant names.
 struct Publication<'a> {
     source: TransferItem<'a>,
-    target: &'a OwnedFd,
+    target: &'a Destination,
     temp: Option<Temp>,
     move_source: Option<MoveSource>,
     defer_source_cleanup: bool,
@@ -806,9 +768,9 @@ struct Publication<'a> {
 
 impl<'a> Publication<'a> {
     #[cfg(test)]
-    fn new(mode: TransferMode, source: TransferItem<'a>, target: &'a OwnedFd) -> Result<Self> {
+    fn new(mode: TransferMode, source: TransferItem<'a>, target: &'a Destination) -> Result<Self> {
         let temp = if mode == TransferMode::Copy {
-            Some(Temp::copy_from(source, rustix::io::dup(target)?, None)?)
+            Some(Temp::copy_from(source, target, None)?)
         } else {
             None
         };
@@ -823,7 +785,7 @@ impl<'a> Publication<'a> {
 
     fn prepared(
         source: TransferItem<'a>,
-        target: &'a OwnedFd,
+        target: &'a Destination,
         temp: Option<Temp>,
         move_source: Option<MoveSource>,
     ) -> Self {
@@ -845,7 +807,8 @@ impl<'a> Publication<'a> {
                 self.source.verify()?;
             }
             let flags = if let Some(stat) = overwrite {
-                let current = stat_optional(self.target, name)?.ok_or_else(transfer_changed)?;
+                let current =
+                    stat_optional(&self.target.parent, name)?.ok_or_else(transfer_changed)?;
                 if Kind::from(&current) != Kind::File
                     || file_version(stat) != file_version(&current)
                 {
@@ -860,14 +823,16 @@ impl<'a> Publication<'a> {
                 None => fs::renameat_with(
                     self.source.parent,
                     self.source.name,
-                    self.target,
+                    &self.target.parent,
                     name,
                     flags,
                 ),
             };
             match result {
                 Ok(()) => {
-                    fs::fsync(self.target)?;
+                    if self.temp.is_none() {
+                        fs::fsync(&self.target.parent)?;
+                    }
                     if let Some(tree) = &self.move_source
                         && !self.defer_source_cleanup
                     {
@@ -884,15 +849,11 @@ impl<'a> Publication<'a> {
                 }
                 Err(Errno::EXIST) if overwrite.is_none() => return Ok(false),
                 Err(Errno::XDEV) if self.temp.is_none() => {
-                    if overwrite.is_none() && stat_optional(self.target, name)?.is_some() {
+                    if overwrite.is_none() && stat_optional(&self.target.parent, name)?.is_some() {
                         return Ok(false);
                     }
                     let tree = MoveSource::capture(self.source)?;
-                    self.temp = Some(Temp::copy_from(
-                        self.source,
-                        rustix::io::dup(self.target)?,
-                        Some(&tree),
-                    )?);
+                    self.temp = Some(Temp::copy_from(self.source, self.target, Some(&tree))?);
                     self.move_source = Some(tree);
                 }
                 Err(err) => return Err(err.into()),
@@ -901,7 +862,7 @@ impl<'a> Publication<'a> {
     }
 
     fn publish_renamed(&mut self, name: &CStr, limit: usize) -> Result<CString> {
-        let fs_limit = fs::fstatvfs(self.target)?.f_namemax as usize;
+        let fs_limit = fs::fstatvfs(&self.target.parent)?.f_namemax as usize;
         let limit = limit.min(MAX_NAME).min(fs_limit);
         for _ in 0..16 {
             let id = random_id()?;
@@ -940,69 +901,6 @@ fn renamed_name(name: &CStr, kind: Kind, limit: usize, suffix: &str) -> Result<C
     renamed.extend_from_slice(suffix.as_bytes());
     renamed.extend_from_slice(extension);
     CString::new(renamed).map_err(|_| Error::internal())
-}
-
-pub(crate) struct Temp {
-    parent: OwnedFd,
-    name: CString,
-    directory: bool,
-    active: std::cell::Cell<bool>,
-}
-
-impl Temp {
-    fn new(parent: OwnedFd, directory: bool) -> Result<Self> {
-        let name = CString::new(format!("{TEMP_PREFIX}{}", random_id()?))
-            .map_err(|_| Error::internal())?;
-        Ok(Self {
-            parent,
-            name,
-            directory,
-            active: false.into(),
-        })
-    }
-
-    fn open_new(&self) -> Result<File> {
-        let file = create_file(&self.parent, &self.name, 0o600)?;
-        self.active.set(true);
-        Ok(file)
-    }
-
-    fn mkdir(&self) -> Result<OwnedFd> {
-        fs::mkdirat(&self.parent, &self.name, Mode::from_bits_truncate(0o700))?;
-        self.active.set(true);
-        Ok(fs::openat(
-            &self.parent,
-            &self.name,
-            dir_flags(),
-            Mode::empty(),
-        )?)
-    }
-
-    fn commit(self, dest: &CStr, path: &str) -> Result<Entry> {
-        self.rename(dest, RenameFlags::NOREPLACE)?;
-        entry_at(&self.parent, dest, path)
-    }
-
-    fn rename(&self, dest: &CStr, flags: RenameFlags) -> rustix::io::Result<()> {
-        fs::renameat_with(&self.parent, &self.name, &self.parent, dest, flags)?;
-        self.active.set(false);
-        Ok(())
-    }
-}
-
-impl Drop for Temp {
-    fn drop(&mut self) {
-        if self.active.get() {
-            if self.directory {
-                // Copy may create a child at MAX_DEPTH before a failed traversal.
-                if let Ok(mount) = move_source::mount_id(&self.parent) {
-                    let _ = remove_at(&self.parent, &self.name, MAX_DEPTH + 1, true, Some(mount));
-                }
-            } else {
-                let _ = fs::unlinkat(&self.parent, &self.name, AtFlags::empty());
-            }
-        }
-    }
 }
 
 fn dir_flags() -> OFlags {
@@ -1193,47 +1091,6 @@ fn set_pinned_mode(fd: &OwnedFd, mode: Mode) -> Result<()> {
         mode,
         AtFlags::empty(),
     )?)
-}
-
-fn remove_at(
-    parent: &OwnedFd,
-    name: &CStr,
-    remaining: usize,
-    staged: bool,
-    expected_mount: Option<u64>,
-) -> Result<()> {
-    if remaining == 0 {
-        return Err(Error::bad_path());
-    }
-    let (pinned, stat) = pin_entry(parent, name)?;
-    if let Some(mount) = expected_mount {
-        if move_source::mount_id(&pinned)? != mount {
-            return Err(Error::conflict("不能删除挂载点或挂载点中的内容"));
-        }
-    }
-    if Kind::from(&stat) == Kind::Directory {
-        if staged && stat.st_mode & 0o700 != 0o700 {
-            // A staged move may already have restored a read-only directory's permissions.
-            set_pinned_mode(&pinned, Mode::RWXU)?;
-        }
-        let dir = fs::openat(&pinned, c".", dir_flags(), Mode::empty())?;
-        for item in Dir::read_from(&dir)? {
-            let item = item?;
-            if !is_dot(item.file_name()) {
-                remove_at(
-                    &dir,
-                    item.file_name(),
-                    remaining - 1,
-                    staged,
-                    expected_mount,
-                )?;
-            }
-        }
-        fs::unlinkat(parent, name, AtFlags::REMOVEDIR)?;
-    } else {
-        fs::unlinkat(parent, name, AtFlags::empty())?;
-    }
-    Ok(())
 }
 
 fn is_dot(name: &CStr) -> bool {

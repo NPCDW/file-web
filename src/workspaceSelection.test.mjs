@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { computed, effectScope, ref, shallowRef, watch } from 'vue'
+import { computed, effectScope, ref, shallowRef, triggerRef, watch } from 'vue'
 import { useWorkspaceSelection } from './workspaceSelection.ts'
 
 const items = ['alpha.txt', 'beta.txt', 'almanac'].map(name => ({ path: name, name }))
@@ -21,6 +21,31 @@ function fixture(t) {
   const selection = scope.run(() => useWorkspaceSelection(() => visible.value, () => folder.value, () => valid.value))
   return { entries, folder, valid, filter, reverse, layout, selection }
 }
+
+test('appended pages extend the path index and each refresh replaces it, including equal-length pages', t => {
+  const scope = effectScope()
+  t.after(() => scope.stop())
+  const entries = shallowRef(items.slice(0, 1))
+  const complete = ref(false)
+  const selection = scope.run(() => useWorkspaceSelection(() => entries.value, () => '', () => true, () => complete.value))
+  selection.toggleSelection(items[0].path, true)
+  entries.value.push(items[1])
+  triggerRef(entries)
+  selection.toggleSelection(items[1].path, true)
+  assert.deepEqual(selection.selectedEntries.value, items.slice(0, 2))
+  entries.value = [items[2], items[1]]
+  assert.equal(selection.entryFor(items[0].path), undefined)
+  assert.equal(selection.entryFor(items[2].path), items[2])
+  assert.deepEqual(selection.selectedEntries.value, [items[1], items[0]])
+  const updated = { ...items[0], size: 17 }
+  entries.value.push(updated)
+  triggerRef(entries)
+  complete.value = true
+  assert.deepEqual(selection.selectedEntries.value, [items[1], updated])
+  selection.selectVisible(true)
+  assert.deepEqual(selection.selectedEntries.value, entries.value)
+  assert.equal(selection.allSelected.value, true)
+})
 
 test('select all selects only current matches and a filter permanently drops hidden items', t => {
   const { filter, selection } = fixture(t)

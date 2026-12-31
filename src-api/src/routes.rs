@@ -221,7 +221,7 @@ async fn copy_progress(
     let progress = app
         .copy_progress
         .lock()
-        .await
+        .map_err(|_| Error::internal())?
         .get(&query.id)
         .cloned()
         .ok_or(Error(StatusCode::NOT_FOUND, "复制任务不存在"))?;
@@ -268,22 +268,42 @@ async fn move_entry(State(app): State<Arc<App>>, body: JsonInput<Transfer>) -> R
     Ok(Json(entry))
 }
 
+struct CopyRegistration<'a> {
+    app: &'a App,
+    id: String,
+    progress: Arc<CopyProgress>,
+}
+
+impl<'a> CopyRegistration<'a> {
+    fn register(app: &'a App, id: String) -> Result<Self> {
+        let mut tasks = app.copy_progress.lock().map_err(|_| Error::internal())?;
+        if tasks.contains_key(&id) {
+            return Err(Error::conflict("复制进度编号已在使用中"));
+        }
+        let progress = Arc::new(CopyProgress::new());
+        tasks.insert(id.clone(), progress.clone());
+        Ok(Self { app, id, progress })
+    }
+}
+
+impl Drop for CopyRegistration<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut tasks) = self.app.copy_progress.lock() {
+            tasks.remove(&self.id);
+        }
+    }
+}
+
 async fn copy(
     State(app): State<Arc<App>>,
     body: JsonInput<Transfer>,
 ) -> Result<(StatusCode, Json<CopyResult>)> {
     let request = payload(body)?;
-    let progress = request
+    let registration = request
         .progress_id
-        .as_ref()
-        .map(|_| Arc::new(CopyProgress::new()));
-    if let (Some(id), Some(progress)) = (&request.progress_id, &progress) {
-        app.copy_progress
-            .lock()
-            .await
-            .insert(id.clone(), progress.clone());
-    }
-    let progress_id = request.progress_id.clone();
+        .map(|id| CopyRegistration::register(&app, id))
+        .transpose()?;
+    let progress = registration.as_ref().map(|task| task.progress.clone());
     let prepared = app
         .clone()
         .read(move |files| {
@@ -295,24 +315,12 @@ async fn copy(
                 progress,
             )
         })
-        .await;
-    let prepared = match prepared {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            if let Some(id) = progress_id {
-                app.copy_progress.lock().await.remove(&id);
-            }
-            return Err(error);
-        }
-    };
-    let result = app
+        .await?;
+    let published = app
         .clone()
-        .write(move |files| files.publish_transfer(prepared)?.finish())
-        .await;
-    if let Some(id) = progress_id {
-        app.copy_progress.lock().await.remove(&id);
-    }
-    let result = result?;
+        .write(move |files| files.publish_transfer(prepared))
+        .await?;
+    let result = app.clone().read(move |_| published.finish()).await?;
     Ok((StatusCode::CREATED, Json(result)))
 }
 
@@ -361,8 +369,7 @@ async fn upload(
                 file.write_all(&bytes).await?;
             }
         }
-        file.sync_all().await?;
-        Ok::<_, Error>(())
+        verify_upload(&mut file, written).await
     })
     .await
     .map_err(|_| Error(StatusCode::REQUEST_TIMEOUT, "上传超时"))??;
@@ -373,6 +380,16 @@ async fn upload(
                 .await?,
         ),
     ))
+}
+
+async fn verify_upload(file: &mut tokio::fs::File, written: u64) -> Result<()> {
+    // Tokio may still have a pending write when write_all returns.
+    file.flush().await?;
+    file.sync_all().await?;
+    if file.metadata().await?.len() != written {
+        return Err(Error::internal());
+    }
+    Ok(())
 }
 
 struct UploadReservation {
@@ -410,37 +427,6 @@ impl UploadReservation {
 impl Drop for UploadReservation {
     fn drop(&mut self) {
         self.used.fetch_sub(self.bytes, Ordering::AcqRel);
-    }
-}
-
-#[cfg(test)]
-mod upload_quota_tests {
-    use super::*;
-
-    #[test]
-    fn upload_reservations_enforce_the_shared_staging_limit_and_release_on_drop() {
-        let used = Arc::new(AtomicU64::new(0));
-        let mut first = UploadReservation {
-            used: used.clone(),
-            limit: 10,
-            bytes: 0,
-        };
-        let mut second = UploadReservation {
-            used: used.clone(),
-            limit: 10,
-            bytes: 0,
-        };
-        first.reserve(7).unwrap();
-        assert_eq!(
-            second.reserve(4).unwrap_err().0,
-            StatusCode::TOO_MANY_REQUESTS
-        );
-        second.reserve(3).unwrap();
-        assert_eq!(used.load(Ordering::Acquire), 10);
-        drop(first);
-        assert_eq!(used.load(Ordering::Acquire), 3);
-        drop(second);
-        assert_eq!(used.load(Ordering::Acquire), 0);
     }
 }
 
@@ -623,4 +609,95 @@ fn attachment(name: &str) -> Result<HeaderValue> {
 
 fn header_value(value: &str) -> Result<HeaderValue> {
     HeaderValue::from_str(value).map_err(|_| Error::internal())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn upload_checks_pending_write_errors_and_the_staged_length() {
+        let mut full = tokio::fs::File::options()
+            .write(true)
+            .open("/dev/full")
+            .await
+            .unwrap();
+        full.write_all(b"upload").await.unwrap();
+        assert_eq!(
+            verify_upload(&mut full, 6).await.unwrap_err().0,
+            StatusCode::INSUFFICIENT_STORAGE
+        );
+
+        let mut short = tokio::fs::File::from_std(tempfile::tempfile().unwrap());
+        short.write_all(b"up").await.unwrap();
+        assert!(verify_upload(&mut short, 6).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn dropping_a_pending_copy_releases_its_exclusive_progress_id() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("source"), b"data").unwrap();
+        let app = Arc::new(
+            App::new(crate::Settings {
+                root: root.path().to_owned(),
+                web_root: root.path().join("missing"),
+                token: crate::random_id().unwrap(),
+                secure_cookies: false,
+                upload_limit: 1024,
+            })
+            .unwrap(),
+        );
+        let request = || {
+            copy(
+                State(app.clone()),
+                Ok(Json(Transfer {
+                    source: "source".into(),
+                    destination: "target".into(),
+                    conflict: None,
+                    progress_id: Some("test".into()),
+                })),
+            )
+        };
+        let guard = app.writes.lock().await;
+        {
+            let mut pending = std::pin::pin!(request());
+            std::future::poll_fn(|cx| {
+                assert!(pending.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            assert_eq!(request().await.err().unwrap().0, StatusCode::CONFLICT);
+            assert!(app.copy_progress.lock().unwrap().contains_key("test"));
+        }
+        assert!(app.copy_progress.lock().unwrap().is_empty());
+        drop(guard);
+        assert_eq!(request().await.unwrap().0, StatusCode::CREATED);
+        assert!(app.copy_progress.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn upload_reservations_enforce_the_shared_staging_limit_and_release_on_drop() {
+        let used = Arc::new(AtomicU64::new(0));
+        let mut first = UploadReservation {
+            used: used.clone(),
+            limit: 10,
+            bytes: 0,
+        };
+        let mut second = UploadReservation {
+            used: used.clone(),
+            limit: 10,
+            bytes: 0,
+        };
+        first.reserve(7).unwrap();
+        assert_eq!(
+            second.reserve(4).unwrap_err().0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        second.reserve(3).unwrap();
+        assert_eq!(used.load(Ordering::Acquire), 10);
+        drop(first);
+        assert_eq!(used.load(Ordering::Acquire), 3);
+        drop(second);
+        assert_eq!(used.load(Ordering::Acquire), 0);
+    }
 }

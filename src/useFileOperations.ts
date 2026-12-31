@@ -16,8 +16,8 @@ import { applyConflictPolicy, checkTransfers, runCheckedTransfers } from './work
 export function useFileOperations(options: {
   dialog: DialogRef
   dialogBusy: Ref<boolean>
-  listing: Pick<ReturnType<typeof useDirectoryListing>, 'path' | 'entries' | 'loading' | 'listError' | 'load' | 'loadStorage' | 'refresh'>
-  selection: Pick<ReturnType<typeof useWorkspaceSelection>, 'selectedEntries' | 'selectedCount' | 'isSelected' | 'clearSelection'>
+  listing: Pick<ReturnType<typeof useDirectoryListing>, 'path' | 'loading' | 'listError' | 'load' | 'loadStorage' | 'refresh'>
+  selection: Pick<ReturnType<typeof useWorkspaceSelection>, 'entryFor' | 'selectedEntries' | 'selectedCount' | 'isSelected' | 'clearSelection'>
   active(): boolean
   revision(): number
   expireSession(notice: string): void
@@ -26,7 +26,7 @@ export function useFileOperations(options: {
   flash(message: string, error?: boolean): void
 }) {
   const { dialog, dialogBusy, selection, active, revision: currentRevision, openEntry, closeDialog, flash } = options
-  const { path, entries, loading, listError, load, loadStorage, refresh: refreshDirectory } = options.listing
+  const { path, loading, listError, load, loadStorage, refresh: refreshDirectory } = options.listing
   const transferConflicts = computed(() => {
     const panel = dialog.value
     return panel?.kind === 'transfer' ? panel.checks.filter(item => item.state === 'conflict') : []
@@ -134,13 +134,12 @@ export function useFileOperations(options: {
 
   async function moveEntriesTo(items: Entry[], target: EntryTarget, batch: boolean) {
     if (!active() || loading.value || listError.value || dialog.value || !items.length) return
-    const current = new Map(entries.value.map(entry => [entry.path, entry]))
     const moving = items.flatMap(item => {
-      const entry = current.get(item.path)
+      const entry = selection.entryFor(item.path)
       return entry?.kind === item.kind ? [entry] : []
     })
     const ancestor = target.kind === 'directory' && isAncestorDirectory(path.value, target.path)
-    if ((!ancestor && current.get(target.path)?.kind !== target.kind) || moving.length !== items.length) return
+    if ((!ancestor && selection.entryFor(target.path)?.kind !== target.kind) || moving.length !== items.length) return
     if (!canMoveEntries(moving, target) || new Set(moving.map(entry => entry.path)).size !== moving.length) return
     if (!batch && moving.length !== 1) return
     if (batch && (selection.selectedCount.value !== moving.length || moving.some(entry => !selection.isSelected(entry.path)))) return
@@ -209,15 +208,16 @@ export function useFileOperations(options: {
         let polling = true
         let timer: ReturnType<typeof setTimeout> | undefined
         const poll = async () => {
-          if (!polling) return
+          if (!polling || !isCurrent()) return
           try {
             const current = await api.copyProgress(progressId)
-            if (polling) report(current.copied)
+            if (polling && isCurrent()) report(current.copied)
           } catch { /* The copy request owns the final result. */ }
           if (polling) timer = setTimeout(() => { void poll() }, 120)
         }
-        void poll()
-        return api.copy(item.path, item.destination, false, policy, progressId).finally(() => {
+        const copy = api.copy(item.path, item.destination, false, policy, progressId)
+        timer = setTimeout(() => { void poll() }, 120)
+        return copy.finally(() => {
           polling = false
           if (timer !== undefined) clearTimeout(timer)
         })

@@ -78,6 +78,8 @@ impl Node {
         let (fd, stat) = pin_on_mount(parent, name, mount)?;
         if Kind::from(&self.stat) == Kind::Directory {
             require(same_node(&self.stat, &stat))?;
+            // A copy can start outside the write lock after the last verification.
+            let _guard = lock_directory(&fd)?;
             // Never enumerate for deletion. In a changed directory only individually verified
             // children are candidates; the directory itself is not ours to remove anymore.
             for (child_name, child) in &self.children {
@@ -107,9 +109,18 @@ impl Node {
     }
 }
 
+fn lock_directory(fd: &OwnedFd) -> Result<OwnedFd> {
+    let dir = fs::openat(fd, c".", dir_flags(), Mode::empty())?;
+    // Staged writes hold a shared lock on their final parent.
+    fs::flock(&dir, fs::FlockOperation::NonBlockingLockExclusive)
+        .map_err(|_| Error::conflict("目录正被使用或有未完成的临时写入"))?;
+    Ok(dir)
+}
+
 fn names(fd: &OwnedFd) -> Result<BTreeSet<CString>> {
     let mut names = BTreeSet::new();
-    let dir = fs::openat(fd, c".", dir_flags(), Mode::empty())?;
+    let dir = lock_directory(fd)?;
+    fs::flock(&dir, fs::FlockOperation::Unlock)?;
     for item in Dir::new(dir)? {
         let item = item?;
         let name = item.file_name();
@@ -165,7 +176,7 @@ pub(super) fn mount_id(fd: &OwnedFd) -> Result<u64> {
             info.lines()
                 .find_map(|line| line.strip_prefix("mnt_id:")?.trim().parse().ok())
         })
-        .ok_or_else(|| Error::conflict("无法确认源项目的挂载边界，不能跨文件系统移动"))
+        .ok_or_else(|| Error::conflict("无法确认文件系统的挂载边界"))
 }
 
 fn require(matches: bool) -> Result<()> {

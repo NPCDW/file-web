@@ -21,7 +21,7 @@ impl CopySnapshot {
 
     pub(super) fn stage(
         source: TransferItem<'_>,
-        parent: OwnedFd,
+        target: &Destination,
         path: &str,
         progress: Option<Arc<CopyProgress>>,
     ) -> Result<(Temp, Self)> {
@@ -42,7 +42,7 @@ impl CopySnapshot {
         if !same_version(source.stat, &stat) {
             watch.changed();
         }
-        let temp = Temp::copy_pinned(&pinned, &stat, parent, None, Some(watch), progress)?;
+        let temp = Temp::copy_pinned(&pinned, &stat, target, None, Some(watch), progress)?;
         Ok((
             temp,
             Self {
@@ -209,18 +209,18 @@ fn copy_names(fd: &OwnedFd) -> Result<BTreeSet<CString>> {
 impl Temp {
     pub(super) fn copy_from(
         source: TransferItem<'_>,
-        parent: OwnedFd,
+        target: &Destination,
         moving: Option<&MoveSource>,
     ) -> Result<Self> {
         let (pinned, stat) = pin_entry(source.parent, source.name)?;
         source.verify_stat(&stat)?;
-        Self::copy_pinned(&pinned, &stat, parent, moving, None, None)
+        Self::copy_pinned(&pinned, &stat, target, moving, None, None)
     }
 
     fn copy_pinned(
         pinned: &OwnedFd,
         stat: &Stat,
-        parent: OwnedFd,
+        target: &Destination,
         moving: Option<&MoveSource>,
         mut watch: Option<CopyWatch<'_>>,
         progress: Option<Arc<CopyProgress>>,
@@ -232,7 +232,7 @@ impl Temp {
         };
         copy.check_mount(pinned)?;
         let kind = Kind::from(stat);
-        let temp = Self::new(parent, kind == Kind::Directory)?;
+        let temp = Self::new(target, kind == Kind::Directory)?;
         match kind {
             Kind::File => {
                 copy.file(pinned, stat, &mut temp.open_new()?)?;

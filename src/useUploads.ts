@@ -1,16 +1,11 @@
 import { ref } from 'vue'
-import { api, ApiError, messageOf } from './api.ts'
+import { api, isUncertainResult, messageOf } from './api.ts'
 import { joinPath, validateName } from './files.ts'
 import { uploadFolderContents } from './folderUpload.ts'
 import type { DialogRef } from './workspaceDialog.ts'
 import type { FolderFiles, UploadMode } from './uploadSelection.ts'
 
 export type UploadProgress = { phase: 'directory' | 'file'; name: string; done: number; total: number }
-
-function isUnknownWrite(reason: unknown) {
-  return reason instanceof ApiError
-    && (reason.status === 0 || [408, 502, 504].includes(reason.status) || (reason.status >= 200 && reason.status < 300))
-}
 
 function folderUploadCount(files: FolderFiles) {
   const directories = new Set(files.directories ?? [])
@@ -57,8 +52,9 @@ export function useUploads(options: {
         successes++
       } catch (reason) {
         if (revision !== options.revision()) return
-        failures.value.push(file.name + '：' + (isUnknownWrite(reason) ? '服务端结果未确认，请检查目录后再决定是否重试。' : messageOf(reason)))
-        if (isUnknownWrite(reason)) break
+        const uncertain = isUncertainResult(reason)
+        failures.value.push(file.name + '：' + (uncertain ? '服务端结果未确认，请检查目录后再决定是否重试。' : messageOf(reason)))
+        if (uncertain) break
       }
       if (revision !== options.revision()) return
       progress.value.done++
@@ -89,8 +85,9 @@ export function useUploads(options: {
         upload: (target, file) => api.upload(target, file),
         progress: current => { if (isCurrent()) progress.value = current },
         failure: (label, reason) => {
-          if (isCurrent()) failures.value.push(label + '：' + (isUnknownWrite(reason) ? '服务端结果未确认，请检查目录后再决定是否重试。' : messageOf(reason)))
-          if (isUnknownWrite(reason)) uncertain = true
+          const unknown = isUncertainResult(reason)
+          if (isCurrent()) failures.value.push(label + '：' + (unknown ? '服务端结果未确认，请检查目录后再决定是否重试。' : messageOf(reason)))
+          if (unknown) uncertain = true
         },
       })
       if (isCurrent() && (created || uploaded)) options.flash('已创建 ' + created + ' 个文件夹，上传 ' + uploaded + ' 个文件。')

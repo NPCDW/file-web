@@ -69,6 +69,7 @@ struct Store {
 
 struct Job {
     owner: String,
+    paths: Arc<[String]>,
     format: Format,
     filename: String,
     expires: Option<Instant>,
@@ -86,11 +87,11 @@ enum Outcome {
 pub(crate) struct Create {
     paths: Vec<String>,
     format: Format,
-    #[serde(default)]
+    #[serde(default, rename = "requestId", alias = "request_id")]
     request_id: Option<String>,
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Deserialize, PartialEq)]
 pub(crate) enum Format {
     #[serde(rename = "zip")]
     Zip,
@@ -186,7 +187,10 @@ impl Archives {
             end -= 1;
         }
         let filename = format!("{}.{}", &stem[..end], format.extension());
-        let id = request_id.unwrap_or(random_id()?);
+        let id = match request_id {
+            Some(id) => id,
+            None => random_id()?,
+        };
         if id.is_empty()
             || id.len() > 128
             || !id
@@ -198,16 +202,14 @@ impl Archives {
         let store = &self.0;
         let limits = store.limits;
         store.sweep();
-        let prepare_permit = store.preparing.clone().try_acquire_owned().map_err(|_| {
-            Error(
-                StatusCode::TOO_MANY_REQUESTS,
-                "归档准备任务已达并发上限，请稍后重试",
-            )
-        })?;
-        {
+        let paths: Arc<[String]> = paths.into();
+        let prepare_permit = {
             let mut jobs = store.jobs.lock().map_err(|_| Error::internal())?;
             if let Some(job) = jobs.get(&id) {
                 if job.owner == owner {
+                    if job.format != format || job.paths != paths {
+                        return Err(Error::conflict("归档请求编号已用于其他任务"));
+                    }
                     return Ok(Created { id });
                 }
                 return Err(Error(
@@ -223,13 +225,17 @@ impl Archives {
                     "归档任务已达上限，请稍后重试",
                 ));
             }
-            if jobs.contains_key(&id) {
-                return Err(Error::internal());
-            }
+            let permit = store.preparing.clone().try_acquire_owned().map_err(|_| {
+                Error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "归档准备任务已达并发上限，请稍后重试",
+                )
+            })?;
             jobs.insert(
                 id.clone(),
                 Job {
                     owner,
+                    paths: paths.clone(),
                     format,
                     filename,
                     expires: Some(Instant::now() + limits.prepare_time + limits.sweep),
@@ -244,7 +250,8 @@ impl Archives {
                     outcome: Outcome::Preparing,
                 },
             );
-        }
+            permit
+        };
         self.start_sweeper();
         let store = Arc::clone(store);
         let job_id = id.clone();
@@ -252,6 +259,7 @@ impl Archives {
             let _prepare_permit = prepare_permit;
             let quota = Arc::clone(&store.quota);
             let deadline = Instant::now() + limits.prepare_time;
+            let job_paths = paths.clone();
             let result = tokio::task::spawn_blocking(move || {
                 build(&files, &paths, format, quota, limits, deadline)
             })
@@ -259,6 +267,8 @@ impl Archives {
             .unwrap_or_else(|_| Err(Error::internal()));
             if let Ok(mut jobs) = store.jobs.lock()
                 && let Some(job) = jobs.get_mut(&job_id)
+                // A timed-out job's ID may already have been reused.
+                && Arc::ptr_eq(&job.paths, &job_paths)
             {
                 job.expires = Some(Instant::now() + limits.ttl);
                 job.expires_at = Some(

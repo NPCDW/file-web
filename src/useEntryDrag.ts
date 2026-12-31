@@ -1,4 +1,4 @@
-import { computed, onScopeDispose, shallowRef, watch } from 'vue'
+import { computed, isReactive, onScopeDispose, shallowRef, watch } from 'vue'
 import type { Entry } from './api'
 
 export type EntryTarget = Pick<Entry, 'path' | 'kind'>
@@ -33,22 +33,23 @@ export function useEntryDrag(
   move: (items: Entry[], target: EntryTarget, batch: boolean) => void,
   directory: () => string = () => '',
   onStart?: () => void,
+  entryFor: (path: string) => Entry | undefined = path => entries().find(entry => entry.path === path),
 ) {
   const targetPath = shallowRef<string>()
   const preview = shallowRef<EntryDragPreview>()
   const dragging = computed(() => preview.value !== undefined)
-  const currentKinds = computed(() => new Map(entries().map(entry => [entry.path, entry.kind])))
   const selectedKinds = computed(() => new Map(selected().map(entry => [entry.path, entry.kind])))
   const selectionIsCurrent = computed(() => selected().every(isCurrent))
   let gesture: {
     element: HTMLElement; doc: Document; view: Window; pointerId: number;
-    origin: Point; pointer: Point; sources: Entry[]; kinds: ReadonlyMap<string, Entry['kind']>;
+    origin: Point; pointer: Point; sources: Entry[];
     batch: boolean; directory: string; dragging: boolean;
   } | undefined
   let suppressClick = false
+  let stopWatching: (() => void) | undefined
 
   function isCurrent(entry: Entry): boolean {
-    return currentKinds.value.get(entry.path) === entry.kind
+    return entryFor(entry.path)?.kind === entry.kind
   }
 
   function canDrag(entry: Entry): boolean {
@@ -56,19 +57,16 @@ export function useEntryDrag(
     return !batch() || (selectedKinds.value.get(entry.path) === entry.kind && selectionIsCurrent.value)
   }
 
-  function sourcesValid(
-    current: NonNullable<typeof gesture>,
-    kinds: ReadonlyMap<string, Entry['kind']>,
-  ): boolean {
+  function sourcesValid(current: NonNullable<typeof gesture>): boolean {
     if (!enabled() || current.batch !== batch() || current.directory !== directory()) return false
-    if (!current.sources.every(item => kinds.get(item.path) === item.kind)) return false
+    if (!current.sources.every(isCurrent)) return false
     if (!current.batch) return true
     const items = selected()
     return items.length === current.sources.length
       && items.every((item, index) => sameEntry(item, current.sources[index]))
   }
 
-  function targetAt(doc: Document, x: number, y: number, kinds: ReadonlyMap<string, Entry['kind']>): ResolvedTarget | undefined {
+  function targetAt(doc: Document, x: number, y: number): ResolvedTarget | undefined {
     const hit = doc.elementFromPoint?.(x, y)
     const element = hit?.closest?.('[data-entry-path], [data-drop-path]')
     if (!element) return undefined
@@ -76,28 +74,28 @@ export function useEntryDrag(
     if (dropPath !== null) return { path: dropPath, kind: 'directory', navigation: true }
     const entryPath = element.getAttribute('data-entry-path')
     if (entryPath === null) return undefined
-    const kind = kinds.get(entryPath)
+    const kind = entryFor(entryPath)?.kind
     return kind ? { path: entryPath, kind } : undefined
   }
 
   function validTarget(entry: ResolvedTarget): boolean {
     const current = gesture
     if (!current) return false
-    if (!sourcesValid(current, current.kinds)) return false
-    const validLocation = entry.navigation
-      ? entry.kind === 'directory' && isAncestorDirectory(directory(), entry.path)
-      : current.kinds.get(entry.path) === entry.kind
+    if (!sourcesValid(current)) return false
+    const validLocation = !entry.navigation || isAncestorDirectory(directory(), entry.path)
     return validLocation && canMoveEntries(current.sources, entry)
   }
 
   function refreshTarget(current: NonNullable<typeof gesture>): ResolvedTarget | undefined {
-    const target = targetAt(current.doc, current.pointer.x, current.pointer.y, current.kinds)
+    const target = targetAt(current.doc, current.pointer.x, current.pointer.y)
     const valid = target && validTarget(target) ? target : undefined
     targetPath.value = valid?.path
     return valid
   }
 
   function cancel() {
+    stopWatching?.()
+    stopWatching = undefined
     const current = gesture
     gesture = undefined
     targetPath.value = undefined
@@ -137,7 +135,7 @@ export function useEntryDrag(
     current.pointer = { x: event.clientX, y: event.clientY }
     if (!current.dragging) {
       if (Math.hypot(event.clientX - current.origin.x, event.clientY - current.origin.y) < 5) return
-      if (!sourcesValid(current, current.kinds)) return cancel()
+      if (!sourcesValid(current)) return cancel()
       current.dragging = true
       current.element.setPointerCapture?.(current.pointerId)
       onStart?.()
@@ -156,7 +154,6 @@ export function useEntryDrag(
     if (!current || event.pointerId !== current.pointerId) return
     if (!current.dragging || event.button !== 0) return cancel()
     current.pointer = { x: event.clientX, y: event.clientY }
-    current.kinds = new Map(entries().map(item => [item.path, item.kind]))
     const valid = refreshTarget(current)
     const sources = current.sources
     const isBatch = current.batch
@@ -178,7 +175,6 @@ export function useEntryDrag(
     gesture = {
       element, doc, view, pointerId: event.pointerId,
       origin, pointer: origin, sources, batch: isBatch, directory: directory(), dragging: false,
-      kinds: new Map(entries().map(item => [item.path, item.kind])),
     }
     view.addEventListener('pointermove', pointerMove)
     view.addEventListener('pointerup', finish)
@@ -187,6 +183,9 @@ export function useEntryDrag(
     view.addEventListener('blur', cancel)
     view.addEventListener('keydown', keydown)
     element.addEventListener('lostpointercapture', pointerCancel)
+    stopWatching = watch([entries, () => entries().length, selected, batch, enabled, directory], cancel, {
+      flush: 'sync', deep: isReactive(entries()) || isReactive(selected()),
+    })
   }
 
   function click(event: MouseEvent) {
@@ -200,7 +199,6 @@ export function useEntryDrag(
     suppressClick = false
   }
 
-  watch([entries, selected, batch, enabled, directory], cancel, { flush: 'sync', deep: true })
   onScopeDispose(cancel)
 
   return { targetPath, preview, dragging, canDrag, start, cancel, click, resetClick }

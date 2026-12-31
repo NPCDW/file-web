@@ -182,6 +182,37 @@ async fn archive_outcome(fixture: &Fixture, cookie: &str, uri: &str) -> Value {
 }
 
 #[tokio::test]
+async fn archive_request_id_is_idempotent_for_the_same_session_and_selection() {
+    let fixture = Fixture::new();
+    fixture.fixture("example", "text");
+    let cookie = fixture.login_cookie().await;
+    for format in ["zip", "tar.gz"] {
+        let id = format.replace('.', "-");
+        for field in ["requestId", "request_id"] {
+            let body = json!({"paths": ["example"], "format": format, (field): id});
+            let response = fixture
+                .session_call(&cookie, "POST", "/api/archives", Some(body))
+                .await;
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            assert_eq!(json_body(response).await["id"], id);
+        }
+        let changed = json!({"paths": ["other"], "format": format, "requestId": id});
+        assert_eq!(
+            fixture
+                .session_call(&cookie, "POST", "/api/archives", Some(changed))
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+        let uri = format!("/api/archives/{id}");
+        assert_eq!(
+            archive_outcome(&fixture, &cookie, &uri).await["state"],
+            "ready"
+        );
+    }
+}
+
+#[tokio::test]
 async fn archive_downloads_extract_relative_paths_and_empty_directories() {
     let fixture = Fixture::new();
     fs::create_dir_all(fixture.root.path().join("资料/空目录")).unwrap();
@@ -763,6 +794,24 @@ async fn cursor_listing_is_stable_bounded_and_scoped_to_the_session_and_query() 
     .await;
     assert_eq!(second["entries"][0]["name"], "file-2.txt");
     assert_eq!(second["entries"][1]["name"], "file-3.txt");
+    let replay = fixture
+        .session_call(&cookie, "GET", &cursor_query, None)
+        .await;
+    assert_eq!(json_body(replay).await, second);
+    let last_query = format!(
+        "/api/list?limit=3&cursor={}",
+        second["nextCursor"].as_str().unwrap()
+    );
+    for _ in 0..2 {
+        let last = json_body(
+            fixture
+                .session_call(&cookie, "GET", &last_query, None)
+                .await,
+        )
+        .await;
+        assert_eq!(last["entries"][1]["name"], "file-6.txt");
+        assert_eq!(last["nextCursor"], Value::Null);
+    }
     assert_eq!(
         fixture.call("GET", &cursor_query, None).await.status(),
         StatusCode::CONFLICT
@@ -1695,13 +1744,8 @@ async fn paths_and_symlinks_stay_within_managed_directory() {
         )
         .await;
     }
-    assert!(!fs::read_dir(root).unwrap().any(|entry| {
-        entry
-            .unwrap()
-            .file_name()
-            .as_encoded_bytes()
-            .starts_with(b".file-web-tmp-")
-    }));
+    let stage = root.join(".file-web-tmp-file_web_session_standalone");
+    assert_eq!(fs::read_dir(stage).unwrap().count(), 0);
     assert_eq!(
         fixture
             .call("DELETE", "/api/entry?path=folder", None)

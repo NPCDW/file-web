@@ -1,4 +1,4 @@
-import { ApiError, messageOf } from './api.ts'
+import { ApiError, isUncertainResult, messageOf } from './api.ts'
 
 export type BatchMode = 'move' | 'copy' | 'delete'
 type BatchItem = { path: string; name: string }
@@ -43,7 +43,7 @@ export async function runBatch<T extends BatchItem>(items: readonly T[], handler
       copied += itemWeight
     } catch (reason) {
       const status = reason instanceof ApiError ? reason.status : undefined
-      if (status === 0 || status === 408 || status === 502 || status === 504 || (status !== undefined && status >= 200 && status < 300)) {
+      if (isUncertainResult(reason)) {
         outcomes.push({ path, state: 'unknown', error: '未能确认服务端结果；请检查实际文件状态后再决定是否重试。' })
         stop = 'unknown'
         break

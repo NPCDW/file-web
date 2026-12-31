@@ -7,13 +7,16 @@
 | 路径 | 职责 |
 | --- | --- |
 | [`src/App.vue`](src/App.vue)、[`src/components/`](src/components/) | Vue 3 工作区界面：登录、导航、列表布局、对话框、设置和编辑器。 |
-| [`src/useWorkspace.ts`](src/useWorkspace.ts) | 会话、目录与设置状态、对话框和异步操作编排；勾选、布局和主题分别由 `workspaceSelection.ts`、`useLayout.ts`、`useTheme.ts` 管理。 |
+| [`src/useWorkspace.ts`](src/useWorkspace.ts) | 组合工作区状态与对话框。会话和设置分别由 `useWorkspaceSession.ts`、`useWorkspaceSettings.ts` 管理，布局和主题见 `useLayout.ts`、`useTheme.ts`。 |
+| [`src/useDirectoryListing.ts`](src/useDirectoryListing.ts)、[`src/workspaceSelection.ts`](src/workspaceSelection.ts) | 目录导航与分页、勾选和路径索引。虚拟列表、框选与拖动见 `useVirtualList.ts`、`useMarqueeSelection.ts`、`useEntryDrag.ts`。 |
+| [`src/useFileOperations.ts`](src/useFileOperations.ts)、[`src/useFileContent.ts`](src/useFileContent.ts) | 文件操作、预览与编辑。上传和归档任务分别见 `useUploads.ts`、`useArchive.ts`。 |
 | [`src/api.ts`](src/api.ts)、[`src/files.ts`](src/files.ts)、[`src/preferences.ts`](src/preferences.ts) | API 请求与响应类型、文件展示与打开规则、文件偏好及单位转换。 |
 | [`src/workspaceTransfer.ts`](src/workspaceTransfer.ts)、[`src/workspaceBatch.ts`](src/workspaceBatch.ts)、[`src/folderUpload.ts`](src/folderUpload.ts) | 冲突预检与确认、批量执行、目录上传；通过注入回调测试，不依赖页面。 |
-| [`src/components/CodeEditor.vue`](src/components/CodeEditor.vue)、[`src/editorLanguages.ts`](src/editorLanguages.ts) | Monaco 模型、worker 和语言模式。编辑器按需加载，worker 随应用本地打包。 |
+| [`src/components/CodeEditor.vue`](src/components/CodeEditor.vue)、[`src/editorLanguages.ts`](src/editorLanguages.ts) | Monaco 模型、worker 和语言模式。编辑器按需加载，worker 随应用本地打包。模型与原文的偏移映射见 `editorLineEndings.ts`。 |
 | [`src-api/src/main.rs`](src-api/src/main.rs)、[`src-api/src/lib.rs`](src-api/src/lib.rs)、[`src-api/src/routes.rs`](src-api/src/routes.rs) | 加载启动配置、创建 Axum 应用、注册 `/api` 路由及静态前端服务。 |
 | [`src-api/src/config.rs`](src-api/src/config.rs)、[`src-api/src/auth.rs`](src-api/src/auth.rs)、[`src-api/src/error.rs`](src-api/src/error.rs) | YAML 与环境变量、令牌和内存会话、API 错误响应。 |
-| [`src-api/src/files.rs`](src-api/src/files.rs)、[`src-api/src/archives.rs`](src-api/src/archives.rs) | 管理根目录内的文件操作与类型识别；归档任务、暂存配额和清理。实际压缩输出见 `src-api/src/archives/output.rs`。 |
+| [`src-api/src/files.rs`](src-api/src/files.rs)、[`src-api/src/files/`](src-api/src/files/) | 管理根目录内的文件操作与类型识别。分页快照、复制、跨盘移动源校验、按挂载点暂存和空间统计分别见 `listing.rs`、`copy.rs`、`move_source.rs`、`staging.rs`、`storage.rs`。 |
+| [`src-api/src/archives.rs`](src-api/src/archives.rs) | 归档任务、暂存配额和清理。实际压缩输出见 `src-api/src/archives/output.rs`。 |
 | [`Dockerfile`](Dockerfile)、[`docker-compose.yml`](docker-compose.yml)、[Build 工作流](.github/workflows/build.yml) | 镜像构建和测试、容器运行配置、标签触发的 `linux/amd64` / `linux/arm64` 镜像发布。 |
 
 ## 产品定位
@@ -27,7 +30,7 @@
 - **写入与传输：** 创建、上传和重命名不得静默覆盖。移动和复制的冲突预检只读，实际执行仍须检查源、目标与选定策略。批量操作逐项报告，不回滚已完成项目，也不自动重试结果不明的写入。文件操作沿用 `App::read/write` 的阻塞 I/O 和写锁边界。上传使用逐文件原始请求体，不是 multipart；接收流时不持有文件写锁，按单文件限制大小。
 - **预览与编辑：** 以 API 返回的 `kind`、`mime`、`preview` 和 `editable` 为准。保留服务端文本硬上限、手动以文本打开的 `asText` 约定和保存时的 `version` 检查。网页加载阈值和预览上限不属于服务端访问控制。把文件内容视为不可信数据，HTML、SVG、Markdown 仍以源码处理。切换 Monaco 语言模式不应改写正文或触发保存。
 - **设置：** `config/config.yml` 相对于可执行文件，环境变量覆盖 YAML 且不写回。启动参数保存后重启生效，文件偏好即时生效；部分更新中省略字段与明确传 `maxBytes: null` 的含义不同。主题和工具栏布局保存在浏览器，服务端布局仅作为没有本地选择时的默认值。
-- **异步状态：** 在 `useWorkspace.ts` 延续会话代次、列表请求顺序与取消机制，避免过期响应覆盖新目录或会话。归档状态查询和下载是两个阶段；保持任务归属、配额、临时文件清理和单次下载语义，不把「停止跟踪」当作取消服务端任务。
+- **异步状态：** 沿用 `useWorkspaceSession.ts` 的会话代次和 `useDirectoryListing.ts` 的请求顺序与取消机制，避免过期响应覆盖新目录或会话。新快照替换列表数组，续页只追加，以便勾选与拖动共用增量路径索引。归档状态查询和下载是两个阶段；保持任务归属、配额、临时文件清理和单次下载语义，不把「停止跟踪」当作取消服务端任务。
 
 ## 开发与验证
 

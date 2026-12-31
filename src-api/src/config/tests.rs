@@ -85,11 +85,36 @@ fn legacy_compact_layout_loads_and_saves_as_grid() {
 fn invalid_config_can_be_repaired_and_config_links_are_not_followed() {
     let base = tempfile::tempdir().unwrap();
     let (store, _, _) = ConfigStore::open(base.path(), Overrides::default()).unwrap();
+    let mut external = read_config(&store.path).unwrap();
+    external.upload_limit = 12_000_000;
+    write_config(&store.path, &external, false).unwrap();
+    assert_eq!(store.view().unwrap().upload_limit, external.upload_limit);
     fs::write(&store.path, "preferences: [unclosed").unwrap();
+    let fallback = store.view().unwrap();
+    assert!(fallback.config_error.is_some());
+    assert_eq!(fallback.upload_limit, external.upload_limit);
     assert!(ConfigStore::open(base.path(), Overrides::default()).is_err());
     let patch = serde_json::from_value(json!({"preferences":{"layout":"list"}})).unwrap();
     let view = store.update(patch).unwrap();
     assert_eq!(view.config_error, None);
+    assert_eq!(
+        read_config(&store.path).unwrap().upload_limit,
+        external.upload_limit
+    );
+    let backup = fs::read_dir(store.path.parent().unwrap())
+        .unwrap()
+        .flatten()
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("config.invalid-")
+        })
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(backup.path()).unwrap(),
+        "preferences: [unclosed"
+    );
     assert!(matches!(
         read_config(&store.path).unwrap().preferences.layout,
         Layout::List
@@ -98,6 +123,9 @@ fn invalid_config_can_be_repaired_and_config_links_are_not_followed() {
     let elsewhere = base.path().join("elsewhere.yml");
     fs::rename(&store.path, &elsewhere).unwrap();
     symlink(&elsewhere, &store.path).unwrap();
+    let patch = serde_json::from_value(json!({"preferences":{"layout":"grid"}})).unwrap();
+    assert!(store.update(patch).is_err());
+    assert!(store.path.is_symlink());
     assert!(ConfigStore::open(base.path(), Overrides::default()).is_err());
     fs::rename(base.path().join("config"), base.path().join("original")).unwrap();
     symlink(base.path().join("original"), base.path().join("config")).unwrap();

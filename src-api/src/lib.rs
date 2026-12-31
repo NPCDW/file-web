@@ -46,7 +46,7 @@ pub struct App {
     upload_staging_limit: u64,
     writes: Arc<Mutex<()>>,
     config: Option<ConfigStore>,
-    pub(crate) copy_progress: Arc<Mutex<HashMap<String, Arc<CopyProgress>>>>,
+    copy_progress: std::sync::Mutex<HashMap<String, Arc<CopyProgress>>>,
 }
 
 impl App {
@@ -56,8 +56,9 @@ impl App {
 
     fn with_config(directory: &Path, env: Overrides) -> io::Result<(Self, SocketAddr)> {
         let (config, settings, address) = ConfigStore::open(directory, env)?;
-        let app = Self::new_with_cookie(settings, config.cookie_name().to_owned())?;
-        let mut app = app;
+        let mut app = Self::new_with_cookie(settings, config.cookie_name().to_owned())?;
+        // Only configured instances have a persistent identity for startup cleanup.
+        app.files.cleanup_temps();
         app.config = Some(config);
         Ok((app, address))
     }
@@ -74,8 +75,7 @@ impl App {
                 "FILE_WEB_UPLOAD_LIMIT 必须大于 0",
             ));
         }
-        let files = Files::new(&root)?;
-        files.cleanup_temps();
+        let files = Files::for_instance(&root, &cookie_name)?;
         Ok(Self {
             files: Arc::new(files),
             archives: Archives::default(),
@@ -86,7 +86,7 @@ impl App {
             upload_staging_limit: settings.upload_limit.saturating_mul(4),
             writes: Arc::default(),
             config: None,
-            copy_progress: Arc::default(),
+            copy_progress: std::sync::Mutex::default(),
         })
     }
 

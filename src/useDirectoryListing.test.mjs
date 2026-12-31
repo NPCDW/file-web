@@ -58,18 +58,20 @@ test('simultaneous scroll and select-all share one continuation request', async 
     return page([entry('one')], 2, 'snapshot.1')
   })
   await listing.load()
+  const firstPage = listing.entries.value
   const loadAll = listing.loadAll(() => true)
   const scrollRequest = listing.loadMore()
   assert.equal(continuationCalls, 1)
   next.resolve(page([entry('two')], 2))
   assert.equal(await scrollRequest, true)
   assert.equal(await loadAll, true)
+  assert.equal(listing.entries.value, firstPage)
   assert.deepEqual(listing.entries.value.map(item => item.path), ['one', 'two'])
 })
 
-test('an expired continuation stops retry loops and exposes the refresh state', async t => {
+for (const status of [400, 409]) test('a rejected continuation (' + status + ') exposes the refresh state', async t => {
   const { listing } = fixture(t, async (_path, _nearest, _signal, options) => {
-    if (options.cursor) throw new ApiError(409, '目录列表游标已失效，请刷新后重试')
+    if (options.cursor) throw new ApiError(status, '目录列表游标已失效，请刷新后重试')
     return page([entry('one')], 2, 'snapshot.1')
   })
   await listing.load()

@@ -35,7 +35,7 @@ const {
   session, token, loginBusy, loginError, loginNotice, logoutBusy, path, entries, storage, loading, listError, filter,
   settings, settingsLoading, settingsError, settingsSaving, loadSettings, updateSettings, addShortcut,
   sort, crumbs, visibleEntries, dialog, dialogBusy, dirty, upload, uploadFailures, downloading, toast,
-  selectedEntries, selectedCount, allSelected, isSelected, toggleSelection, replaceSelection, clearSelection,
+  entryFor, selectedEntries, selectedCount, allSelected, isSelected, toggleSelection, replaceSelection, clearSelection,
   startBatch, submitBatch, moveEntriesTo, submitTransfer, transferConflicts, pendingTransferConflicts, transferConflict, resolveTransferConflict, openTransferTarget,
   archiveTask, startArchive, submitArchive, archiveDownloadStarted, dismissArchive,
   connect, disconnect, load, navigate, changeSort, openEntry, openDetails, confirmOpen, mediaFailed, saveEditor, startOperation, submitOperation,
@@ -72,6 +72,7 @@ const {
   (items, target, batch) => { void moveEntriesTo(items, target, batch) },
   () => path.value,
   () => { cancelMarquee(); dismissMenu() },
+  entryFor,
 )
 const archiveDisabled = computed(() => loading.value || archiveTask.value?.state === 'preparing' || archiveTask.value?.state === 'ready')
 const dialogFullscreen = ref(false)

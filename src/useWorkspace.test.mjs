@@ -591,6 +591,31 @@ test('symlinks and special files can be copied individually', async t => {
   }
 })
 
+test('directory copy starts before polling and ignores a late progress response', async t => {
+  const workspace = await fixture(t)
+  const copy = Promise.withResolvers()
+  const progress = Promise.withResolvers()
+  api.checkTransfer.mock.mockImplementation(async () => ({ conflict: null, itemCount: 3 }))
+  api.copy.mock.mockImplementation(() => copy.promise)
+  api.copyProgress.mock.mockImplementation(() => progress.promise)
+  workspace.startOperation('copy', folder)
+  const panel = workspace.dialog.value
+  panel.directory = '/' + target.path
+  const submitted = workspace.submitTransfer()
+  await settle(() => api.copy.mock.callCount() === 1)
+  assert.equal(api.copyProgress.mock.callCount(), 0)
+  const timer = setTimeout.mock.calls.find(call => call.arguments[1] === 120)
+  timer.arguments[0]()
+  assert.deepEqual(calls('copyProgress'), [[calls('copy')[0][4]]])
+  copy.resolve(entry(destination(folder), 'directory'))
+  await submitted
+  const atCompletion = panel.progress
+  progress.resolve({ copied: 2, total: 3 })
+  await nextTick()
+  assert.equal(panel.progress, atCompletion)
+  assert.equal(panel.outcomes[0].state, 'succeeded')
+})
+
 test('single and batch copy keep changed source paths on successful outcomes', async t => {
   const workspace = await fixture(t)
   const changedPaths = [folder.path, `${folder.path}/旧稿.txt`]
