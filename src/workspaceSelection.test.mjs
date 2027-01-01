@@ -199,3 +199,36 @@ test('a directory change or invalid listing clears all selection, even with the 
   valid.value = true
   assert.equal(selection.selectedCount.value, 0)
 })
+
+test('manual deselection or replacement wins while select-all is waiting on a page', async t => {
+  for (const edit of [selection => selection.toggleSelection('beta.txt', false), selection => selection.replaceSelection(['alpha.txt'])]) {
+    const { selection } = fixture(t)
+    selection.replaceSelection(['alpha.txt', 'beta.txt'])
+    const load = Promise.withResolvers()
+    const task = selection.selectAll(() => load.promise)
+    assert.equal(selection.matchesSelection(items.slice(0, 2)), false)
+    edit(selection)
+    load.resolve(true)
+    assert.equal(await task, false)
+    assert.equal(selection.selectingAll.value, false)
+    assert.deepEqual(selection.selectedEntries.value, [items[0]])
+    assert.equal(selection.matchesSelection([items[0]]), true)
+  }
+})
+
+test('select-all keeps previous selection on load failure and commits only on success', async t => {
+  const { selection, folder } = fixture(t)
+  selection.selectVisible(false)
+  selection.toggleSelection('beta.txt', true)
+  assert.equal(await selection.selectAll(async () => false), false)
+  assert.deepEqual(selection.selectedEntries.value, [items[1]])
+  const task = selection.selectAll(async current => {
+    folder.value = 'new'
+    assert.equal(current(), false)
+    return true
+  })
+  assert.equal(await task, false)
+  assert.equal(selection.selectedCount.value, 0)
+  assert.equal(await selection.selectAll(async () => true), true)
+  assert.deepEqual(selection.selectedEntries.value, items)
+})

@@ -194,7 +194,10 @@ fn environment_wins_without_changing_yaml() {
     assert_eq!(address, "0.0.0.0:9000".parse().unwrap());
     assert!(!base.path().join("data").exists());
     let patch = serde_json::from_value(json!({"root":"data"})).unwrap();
-    assert_eq!(store.update(patch).err().unwrap().0, StatusCode::CONFLICT);
+    assert_eq!(
+        store.update(patch).err().unwrap().0,
+        StatusCode::BAD_REQUEST
+    );
     let patch = serde_json::from_value(json!({"preferences":{"layout":"grid"}})).unwrap();
     let view = store.update(patch).unwrap();
     assert_eq!(view.overridden.len(), 6);
@@ -308,7 +311,10 @@ async fn authenticated_web_settings_persist_and_running_parameters_wait_for_rest
     let previous = fs::read(&path).unwrap();
     for patch in [
         json!({"root":"config"}),
+        json!({"root":null}),
         json!({"webRoot":"."}),
+        json!({"bind":null}),
+        json!({"root":"config","preferences":{"layout":"list"}}),
         json!({"token":"short"}),
         json!({"preferences":{"shortcuts":["../no"]}}),
     ] {
@@ -338,12 +344,13 @@ async fn authenticated_web_settings_persist_and_running_parameters_wait_for_rest
         endpoint,
         Some(&token),
         true,
-        json!({"root":"second","token":NEW_TOKEN,"preferences":{"maxBytes":null}}),
+        json!({"uploadLimit":42,"token":NEW_TOKEN,"preferences":{"maxBytes":null}}),
     )
     .await;
     let view = body(response).await;
     assert_eq!(view["pendingRestart"], true);
-    assert_eq!(view["root"], json!(second_root));
+    assert_eq!(view["root"], json!(base.path().join("data")));
+    assert_eq!(view["uploadLimit"], 42);
     assert!(view.get("token").is_none());
     assert!(!view.to_string().contains(NEW_TOKEN));
     assert_eq!(view["preferences"]["shortcuts"], json!(["资料"]));
@@ -386,5 +393,5 @@ async fn authenticated_web_settings_persist_and_running_parameters_wait_for_rest
         .await,
     )
     .await;
-    assert_eq!(list["entries"][0]["name"], "new-root.txt");
+    assert!(list["entries"].is_array());
 }

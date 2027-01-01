@@ -102,10 +102,11 @@ async fn admission_and_idle_expiration_reclaim_job_slots_and_staging() {
     );
     let second = submit("second", "missing").unwrap();
     assert_failed(terminal(&archives, "second", &second.id).await, "不存在");
-    assert_eq!(
-        submit("third", "a.txt").err().unwrap().0,
-        StatusCode::TOO_MANY_REQUESTS
-    );
+    let third = submit("third", "a.txt").unwrap();
+    assert!(matches!(
+        terminal(&archives, "third", &third.id).await,
+        Status::Ready { .. }
+    ));
     wait_for(|| archives.0.jobs.lock().unwrap().is_empty()).await;
     assert_eq!(archives.0.quota.used(), 0);
     assert_eq!(
@@ -121,6 +122,48 @@ async fn admission_and_idle_expiration_reclaim_job_slots_and_staging() {
         StatusCode::NOT_FOUND
     );
     assert!(submit("first", "a.txt").is_ok());
+}
+
+#[tokio::test]
+async fn failed_archives_do_not_occupy_active_slots_and_have_bounded_retention() {
+    let (_root, files) = fixture();
+    let archives = Archives::new(Limits {
+        jobs: 1,
+        session_jobs: 1,
+        failed_jobs: 2,
+        ..Limits::default()
+    });
+    let mut failed_ids = Vec::new();
+    for _ in 0..4 {
+        let job = archives
+            .submit(
+                "owner".into(),
+                files.clone(),
+                request("missing", Format::Zip),
+            )
+            .unwrap();
+        assert_failed(terminal(&archives, "owner", &job.id).await, "不存在");
+        failed_ids.push(job.id);
+    }
+    let jobs = archives.0.jobs.lock().unwrap();
+    assert_eq!(
+        jobs.values()
+            .filter(|job| matches!(job.outcome, Outcome::Failed(_)))
+            .count(),
+        2
+    );
+    drop(jobs);
+    assert_eq!(
+        archives.status("owner", &failed_ids[0]).err().unwrap().0,
+        StatusCode::NOT_FOUND
+    );
+    let ready = archives
+        .submit("owner".into(), files, request("a.txt", Format::Zip))
+        .unwrap();
+    assert!(matches!(
+        terminal(&archives, "owner", &ready.id).await,
+        Status::Ready { .. }
+    ));
 }
 
 #[tokio::test]

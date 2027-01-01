@@ -1,6 +1,6 @@
 import { ref, shallowRef } from 'vue'
 import { formatBatchCounts } from './workspaceBatch.ts'
-import { api, isUncertainResult, messageOf } from './api.ts'
+import { api, messageOf, writeNotice, writeOutcome } from './api.ts'
 import { joinPath, validateName } from './files.ts'
 import { uploadFolderContents } from './folderUpload.ts'
 import type { DialogRef } from './workspaceDialog.ts'
@@ -20,17 +20,18 @@ export function useUploads(options: {
   const failures = ref<string[]>([])
   const report = shallowRef<{ summary: string; skipped: string[] } | null>(null)
 
-  function recordFailure(name: string, reason: unknown) {
-    const uncertain = isUncertainResult(reason)
-    failures.value.push(name + '：' + (uncertain ? '服务端结果未确认，请检查目录后再决定是否重试。' : messageOf(reason)))
-    return uncertain
+  const counts = { failed: 0, unknown: 0, partial: 0, published: 0 }
+
+  function recordFailure(name: string, reason: unknown, destination: string) {
+    const outcome = writeOutcome(reason)
+    counts[outcome === 'notApplied' ? 'failed' : outcome]++
+    failures.value.push(name + '：' + writeNotice(reason, [joinPath(destination, name)]))
+    return outcome === 'unknown' || outcome === 'partial'
   }
 
-  function reportResults(succeeded: number, uncertain: boolean, skipped: string[]) {
+  function reportResults(succeeded: number, skipped: string[]) {
     if (!failures.value.length) return
-    const unknown = Number(uncertain)
-    const summary = formatBatchCounts({ succeeded, failed: failures.value.length - unknown, unknown, skipped: skipped.length })
-    report.value = { summary, skipped }
+    report.value = { summary: formatBatchCounts({ succeeded, ...counts, skipped: skipped.length }), skipped }
   }
 
   function submit(mode: UploadMode, files: FolderFiles, destination = options.path()) {
@@ -43,7 +44,6 @@ export function useUploads(options: {
     reset()
     progress.value = { phase: 'file', total: files.length, done: 0, name: files[0].name }
     let successes = 0
-    let uncertain = false
     const skipped: string[] = []
     for (const [index, file] of files.entries()) {
       if (revision !== options.revision()) return
@@ -55,8 +55,7 @@ export function useUploads(options: {
         successes++
       } catch (reason) {
         if (revision !== options.revision()) return
-        uncertain = recordFailure(file.name, reason)
-        if (uncertain) {
+        if (recordFailure(file.name, reason, destination)) {
           for (const remaining of files.slice(index + 1)) skipped.push(remaining.name)
           break
         }
@@ -65,10 +64,10 @@ export function useUploads(options: {
       progress.value.done++
     }
     progress.value = null
-    reportResults(successes, uncertain, skipped)
+    reportResults(successes, skipped)
     if (successes) options.flash('已上传 ' + successes + ' 个文件。')
     if (destination === options.path()) options.refresh()
-    else if (successes) options.refreshStorage()
+    else if (successes || counts.published || counts.partial || counts.unknown) options.refreshStorage()
   }
 
   async function uploadFolder(files: FolderFiles, destination = options.path()) {
@@ -78,21 +77,20 @@ export function useUploads(options: {
     reset()
     // Reserve the queue while validating the folder, even if planning rejects it.
     progress.value = { phase: 'directory', name: files.directories?.[0] ?? '文件夹', done: 0, total: 1 }
-    let uncertain = false
     const skipped: string[] = []
     try {
       const { created, uploaded } = await uploadFolderContents(destination, files, {
-        active: () => isCurrent() && !uncertain,
+        active: isCurrent,
         create: target => api.create(target, 'directory'),
         upload: (target, file) => api.upload(target, file),
         progress: current => { if (isCurrent()) progress.value = current },
         failure: (label, reason) => {
-          if (isCurrent()) uncertain = recordFailure(label, reason)
+          if (isCurrent()) recordFailure(label, reason, destination)
         },
         skipped: label => skipped.push(label),
       })
       if (!isCurrent()) return
-      reportResults(created + uploaded, uncertain, skipped)
+      reportResults(created + uploaded, skipped)
       if (created || uploaded) options.flash('已创建 ' + created + ' 个文件夹，上传 ' + uploaded + ' 个文件。')
     } catch (reason) {
       if (isCurrent()) failures.value.push(messageOf(reason))
@@ -108,6 +106,7 @@ export function useUploads(options: {
   function dismissReport() {
     report.value = null
     failures.value = []
+    Object.assign(counts, { failed: 0, unknown: 0, partial: 0, published: 0 })
   }
 
   function reset() {

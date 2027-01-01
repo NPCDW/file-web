@@ -26,6 +26,7 @@ struct Limits {
     downloads: usize,
     jobs: usize,
     session_jobs: usize,
+    failed_jobs: usize,
     entries: usize,
     source_bytes: u64,
     archive_bytes: u64,
@@ -43,6 +44,7 @@ impl Default for Limits {
             downloads: 4,
             jobs: 32,
             session_jobs: 4,
+            failed_jobs: 64,
             entries: 10_000,
             source_bytes: 16 * GIB,
             archive_bytes: 6 * GIB,
@@ -81,6 +83,10 @@ enum Outcome {
     Preparing,
     Ready(Stage),
     Failed(&'static str),
+}
+
+fn active(outcome: &Outcome) -> bool {
+    !matches!(outcome, Outcome::Failed(_))
 }
 
 #[derive(Deserialize)]
@@ -166,10 +172,13 @@ impl Archives {
             request_id,
         } = request;
         if paths.is_empty() {
-            return Err(Error(StatusCode::BAD_REQUEST, "请选择需要归档的文件或目录"));
+            return Err(Error::new(
+                StatusCode::BAD_REQUEST,
+                "请选择需要归档的文件或目录",
+            ));
         }
         if paths.len() > MAX_PATHS {
-            return Err(Error(
+            return Err(Error::new(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "一次最多选择 256 个归档路径",
             ));
@@ -197,7 +206,7 @@ impl Archives {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
         {
-            return Err(Error(StatusCode::BAD_REQUEST, "归档请求编号无效"));
+            return Err(Error::new(StatusCode::BAD_REQUEST, "归档请求编号无效"));
         }
         let store = &self.0;
         let limits = store.limits;
@@ -212,21 +221,25 @@ impl Archives {
                     }
                     return Ok(Created { id });
                 }
-                return Err(Error(
+                return Err(Error::new(
                     StatusCode::NOT_FOUND,
                     "归档任务不存在、已过期或已下载",
                 ));
             }
-            if jobs.len() >= limits.jobs
-                || jobs.values().filter(|job| job.owner == owner).count() >= limits.session_jobs
+            if jobs.values().filter(|job| active(&job.outcome)).count() >= limits.jobs
+                || jobs
+                    .values()
+                    .filter(|job| job.owner == owner && active(&job.outcome))
+                    .count()
+                    >= limits.session_jobs
             {
-                return Err(Error(
+                return Err(Error::new(
                     StatusCode::TOO_MANY_REQUESTS,
                     "归档任务已达上限，请稍后重试",
                 ));
             }
             let permit = store.preparing.clone().try_acquire_owned().map_err(|_| {
-                Error(
+                Error::new(
                     StatusCode::TOO_MANY_REQUESTS,
                     "归档准备任务已达并发上限，请稍后重试",
                 )
@@ -282,6 +295,20 @@ impl Archives {
                     Ok(stage) => Outcome::Ready(stage),
                     Err(error) => Outcome::Failed(error.1),
                 };
+                let failed = store.limits.failed_jobs;
+                let mut failures: Vec<_> = jobs
+                    .iter()
+                    .filter_map(|(id, job)| {
+                        matches!(job.outcome, Outcome::Failed(_)).then(|| (id.clone(), job.expires))
+                    })
+                    .collect();
+                failures.sort_by_key(|(_, expires)| *expires);
+                while failures.len() > failed {
+                    if let Some((id, _)) = failures.first().cloned() {
+                        jobs.remove(&id);
+                        failures.remove(0);
+                    }
+                }
             }
         });
         Ok(Created { id })
@@ -326,7 +353,7 @@ impl Archives {
         let filename = job.filename.clone();
         let body = if head_only {
             let _permit = self.0.downloads.clone().try_acquire_owned().map_err(|_| {
-                Error(
+                Error::new(
                     StatusCode::TOO_MANY_REQUESTS,
                     "归档下载并发数已达上限，请稍后重试",
                 )
@@ -334,7 +361,7 @@ impl Archives {
             Body::empty()
         } else {
             let permit = self.0.downloads.clone().try_acquire_owned().map_err(|_| {
-                Error(
+                Error::new(
                     StatusCode::TOO_MANY_REQUESTS,
                     "归档下载并发数已达上限，请稍后重试",
                 )
@@ -375,7 +402,7 @@ fn find_job<'a>(jobs: &'a HashMap<String, Job>, owner: &str, id: &str) -> Result
     let now = Instant::now();
     jobs.get(id)
         .filter(|job| job.owner == owner && job.expires.is_none_or(|expiry| expiry > now))
-        .ok_or(Error(
+        .ok_or(Error::new(
             StatusCode::NOT_FOUND,
             "归档任务不存在、已过期或已下载",
         ))

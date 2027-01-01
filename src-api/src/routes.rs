@@ -1,6 +1,6 @@
 use std::io::SeekFrom;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::body::{Body, HttpBody};
@@ -74,9 +74,9 @@ fn path(input: QueryInput) -> Result<String> {
 fn payload<T>(input: JsonInput<T>) -> Result<T> {
     input.map(|Json(payload)| payload).map_err(|err| {
         if err.status() == StatusCode::PAYLOAD_TOO_LARGE {
-            Error(err.status(), "请求内容超过大小限制")
+            Error::new(err.status(), "请求内容超过大小限制")
         } else {
-            Error(err.status(), "请求内容格式有误")
+            Error::new(err.status(), "请求内容格式有误")
         }
     })
 }
@@ -90,6 +90,7 @@ async fn save_settings(
     body: JsonInput<SettingsPatch>,
 ) -> Result<Json<SettingsView>> {
     let patch = payload(body)?;
+    patch.validate_writable()?;
     Ok(Json(
         app.access_config(move |config| config.update(patch))
             .await?,
@@ -103,9 +104,20 @@ async fn list(
 ) -> Result<Json<Listing>> {
     let Query(query) = query.map_err(|_| Error::listing_query())?;
     let owner = session.map(|Extension(session)| session.0);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _guard = CancelListing(cancelled.clone());
     Ok(Json(
-        app.read(move |files| files.list_page(query, owner)).await?,
+        app.read(move |files| files.list_page_cancellable(query, owner, Some(&cancelled)))
+            .await?,
     ))
+}
+
+struct CancelListing(Arc<AtomicBool>);
+
+impl Drop for CancelListing {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 async fn info(State(app): State<Arc<App>>, query: QueryInput) -> Result<Json<Entry>> {
@@ -151,10 +163,12 @@ async fn save_text(State(app): State<Arc<App>>, body: JsonInput<Save>) -> Result
         text,
         version,
         as_text,
-    } = payload(body)?;
+    } = payload(body).map_err(Error::before_write)?;
+    let result_path = path.clone();
     Ok(Json(
         app.write(move |files| files.save(&path, &text, &version, as_text))
-            .await?,
+            .await
+            .map_err(|error| error.attach_write_path(&result_path))?,
     ))
 }
 
@@ -168,10 +182,15 @@ async fn create(
     State(app): State<Arc<App>>,
     body: JsonInput<Create>,
 ) -> Result<(StatusCode, Json<Entry>)> {
-    let Create { path, kind } = payload(body)?;
+    let Create { path, kind } = payload(body).map_err(Error::before_write)?;
+    let result_path = path.clone();
     Ok((
         StatusCode::CREATED,
-        Json(app.write(move |files| files.create(&path, kind)).await?),
+        Json(
+            app.write(move |files| files.create(&path, kind))
+                .await
+                .map_err(|error| error.attach_write_path(&result_path))?,
+        ),
     ))
 }
 
@@ -224,7 +243,7 @@ async fn copy_progress(
         .map_err(|_| Error::internal())?
         .get(&query.id)
         .cloned()
-        .ok_or(Error(StatusCode::NOT_FOUND, "复制任务不存在"))?;
+        .ok_or(Error::new(StatusCode::NOT_FOUND, "复制任务不存在"))?;
     let (copied, total) = progress.snapshot();
     Ok(Json(CopyProgressView { copied, total }))
 }
@@ -248,7 +267,9 @@ fn present_policy<'de, D: serde::Deserializer<'de>>(
 }
 
 async fn move_entry(State(app): State<Arc<App>>, body: JsonInput<Transfer>) -> Result<Json<Entry>> {
-    let request = payload(body)?;
+    let request = payload(body).map_err(Error::before_write)?;
+    let source_path = request.source.clone();
+    let destination_path = request.destination.clone();
     let prepared = app
         .clone()
         .read(move |files| {
@@ -260,10 +281,16 @@ async fn move_entry(State(app): State<Arc<App>>, body: JsonInput<Transfer>) -> R
                 None,
             )
         })
-        .await?;
+        .await
+        .map_err(Error::before_write)?;
     let entry = app
         .write(move |files| files.publish_transfer(prepared)?.finish())
-        .await?
+        .await
+        .map_err(|error| {
+            error
+                .attach_write_path(&destination_path)
+                .attach_write_path(&source_path)
+        })?
         .entry;
     Ok(Json(entry))
 }
@@ -298,11 +325,14 @@ async fn copy(
     State(app): State<Arc<App>>,
     body: JsonInput<Transfer>,
 ) -> Result<(StatusCode, Json<CopyResult>)> {
-    let request = payload(body)?;
+    let request = payload(body).map_err(Error::before_write)?;
+    let source_path = request.source.clone();
+    let destination_path = request.destination.clone();
     let registration = request
         .progress_id
         .map(|id| CopyRegistration::register(&app, id))
-        .transpose()?;
+        .transpose()
+        .map_err(Error::before_write)?;
     let progress = registration.as_ref().map(|task| task.progress.clone());
     let prepared = app
         .clone()
@@ -315,27 +345,51 @@ async fn copy(
                 progress,
             )
         })
-        .await?;
+        .await
+        .map_err(Error::before_write)?;
     let published = app
         .clone()
         .write(move |files| files.publish_transfer(prepared))
-        .await?;
-    let result = app.clone().read(move |_| published.finish()).await?;
+        .await
+        .map_err(|error| {
+            error
+                .attach_write_path(&destination_path)
+                .attach_write_path(&source_path)
+        })?;
+    let path = published.path().to_owned();
+    let result = app
+        .clone()
+        .read(move |_| published.finish())
+        .await
+        .map_err(|error| error.confirm_published(&path))?;
     Ok((StatusCode::CREATED, Json(result)))
 }
 
 async fn delete_entry(State(app): State<Arc<App>>, query: QueryInput) -> Result<StatusCode> {
-    let path = path(query)?;
-    app.write(move |files| files.delete(&path)).await?;
+    let path = path(query).map_err(Error::before_write)?;
+    let result_path = path.clone();
+    app.write(move |files| files.delete(&path))
+        .await
+        .map_err(|error| error.attach_write_path(&result_path))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn upload(
     State(app): State<Arc<App>>,
     query: QueryInput,
+    body: Body,
+) -> Result<(StatusCode, Json<Entry>)> {
+    let path = path(query).map_err(Error::before_write)?;
+    receive_upload(app, path.clone(), body)
+        .await
+        .map_err(|error| error.before_write().attach_write_path(&path))
+}
+
+async fn receive_upload(
+    app: Arc<App>,
+    path: String,
     mut body: Body,
 ) -> Result<(StatusCode, Json<Entry>)> {
-    let path = path(query)?;
     let limit = app.upload_limit;
     if body.size_hint().lower() > limit {
         return Err(upload_too_large());
@@ -344,7 +398,8 @@ async fn upload(
     let (temp, file) = app
         .clone()
         .write(move |files| files.start_upload(&target))
-        .await?;
+        .await
+        .map_err(|error| error.attach_write_path(&path))?;
     let mut file = tokio::fs::File::from_std(file);
     let mut reservation = UploadReservation {
         used: app.upload_staging_bytes.clone(),
@@ -359,7 +414,7 @@ async fn upload(
             else {
                 break;
             };
-            let frame = frame.map_err(|_| Error(StatusCode::BAD_REQUEST, "上传连接中断"))?;
+            let frame = frame.map_err(|_| Error::new(StatusCode::BAD_REQUEST, "上传连接中断"))?;
             if let Ok(bytes) = frame.into_data() {
                 reservation.reserve(bytes.len() as u64)?;
                 written = written.saturating_add(bytes.len() as u64);
@@ -372,12 +427,14 @@ async fn upload(
         verify_upload(&mut file, written).await
     })
     .await
-    .map_err(|_| Error(StatusCode::REQUEST_TIMEOUT, "上传超时"))??;
+    .map_err(|_| Error::new(StatusCode::REQUEST_TIMEOUT, "上传超时"))??;
+    let result_path = path.clone();
     Ok((
         StatusCode::CREATED,
         Json(
             app.write(move |files| files.finish_upload(&path, temp))
-                .await?,
+                .await
+                .map_err(|error| error.attach_write_path(&result_path))?,
         ),
     ))
 }
@@ -406,7 +463,7 @@ impl UploadReservation {
                 .checked_add(bytes)
                 .filter(|total| *total <= self.limit)
             else {
-                return Err(Error(
+                return Err(Error::new(
                     StatusCode::TOO_MANY_REQUESTS,
                     "服务器上传暂存空间已满，请等待其他上传完成后重试",
                 ));
@@ -431,7 +488,7 @@ impl Drop for UploadReservation {
 }
 
 fn upload_too_large() -> Error {
-    Error(StatusCode::PAYLOAD_TOO_LARGE, "文件超过服务器的上传上限")
+    Error::new(StatusCode::PAYLOAD_TOO_LARGE, "文件超过服务器的上传上限")
 }
 
 async fn create_archive(
@@ -523,8 +580,9 @@ async fn stream(
             {
                 Some((start, end)) => (start, end - start + 1, true),
                 None => {
-                    let mut response = Error(StatusCode::RANGE_NOT_SATISFIABLE, "文件字节范围无效")
-                        .into_response();
+                    let mut response =
+                        Error::new(StatusCode::RANGE_NOT_SATISFIABLE, "文件字节范围无效")
+                            .into_response();
                     response.headers_mut().insert(
                         header::CONTENT_RANGE,
                         header_value(&format!("bytes */{size}"))?,

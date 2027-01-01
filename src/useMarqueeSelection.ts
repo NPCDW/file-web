@@ -127,8 +127,11 @@ export function useMarqueeSelection(
     const element = surface.value
     const view = element?.ownerDocument.defaultView
     if (!element || !view || !enabled() || event.pointerType !== 'mouse' || event.button !== 0 || !event.isPrimary) return
-    const target = event.target as HTMLElement
-    if (target.closest('thead, .row-actions, [data-entry-draggable="true"]')) return
+    const selector = 'thead, .row-actions, [data-entry-draggable="true"], [data-entry-drag-pending="true"]'
+    const target = event.target as Element | null
+    if (target?.closest(selector)) return
+    const path = event.composedPath?.()
+    if (path?.some(node => typeof (node as Element).matches === 'function' && (node as Element).matches(selector))) return
     cancel()
     suppressClick = false
     const origin = { x: event.clientX, y: event.clientY }

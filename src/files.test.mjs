@@ -176,6 +176,16 @@ test('path checks reject separators in names and traversal or empty path segment
   assert.equal(validateName('记录 #1.txt'), '')
 })
 
+test('path validation shares UTF-8 byte, hierarchy and reserved-name limits with the server', () => {
+  assert.equal(validatePath('a'.repeat(255)), '')
+  assert.match(validatePath('a'.repeat(256)), /255 个 UTF-8 字节/)
+  assert.match(validatePath('名'.repeat(128)), /255 个 UTF-8 字节/)
+  assert.equal(validatePath(Array(128).fill('a').join('/')), '')
+  assert.match(validatePath(Array(129).fill('a').join('/')), /层级限制/)
+  assert.match(validatePath('.file-web-tmp-example'), /保留的暂存前缀/)
+  assert.match(validatePath('root/' + 'x'.repeat(4091)), /路径超出长度/)
+})
+
 test('storage meter renders capacity, used, available and usage threshold states', async t => {
   const server = await createServer({ server: { middlewareMode: true, watch: null, ws: false }, optimizeDeps: { noDiscovery: true } })
   t.after(() => server.close())

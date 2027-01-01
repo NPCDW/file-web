@@ -15,6 +15,12 @@ export function calculateVirtualWindow(
   count: number, layout: VirtualLayout, visibleTop: number, visibleBottom: number, columns: number, overscan = 5,
 ) {
   const { height, gap } = layoutMetrics[layout]
+  return calculateRowWindow(count, visibleTop, visibleBottom, height, gap, columns, overscan)
+}
+
+export function calculateRowWindow(
+  count: number, visibleTop: number, visibleBottom: number, height: number, gap = 0, columns = 1, overscan = 5,
+) {
   const stride = height + gap
   const rows = Math.ceil(count / columns)
   const firstRow = Math.min(rows, Math.max(0, Math.floor(visibleTop / stride) - overscan))

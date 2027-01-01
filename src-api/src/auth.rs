@@ -23,11 +23,10 @@ impl<S: Send + Sync> FromRequestParts<S> for Session {
     type Rejection = Error;
 
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self> {
-        parts
-            .extensions
-            .get::<Self>()
-            .cloned()
-            .ok_or(Error(StatusCode::UNAUTHORIZED, "此操作需要通过浏览器登录"))
+        parts.extensions.get::<Self>().cloned().ok_or(Error::new(
+            StatusCode::UNAUTHORIZED,
+            "此操作需要通过浏览器登录",
+        ))
     }
 }
 
@@ -106,7 +105,7 @@ pub(crate) async fn allow_mutation(request: Request, next: Next) -> Result<Respo
             .get("x-file-web")
             .is_none_or(|value| value != "1")
     {
-        return Err(Error(StatusCode::FORBIDDEN, "缺少文件管理请求标识"));
+        return Err(Error::new(StatusCode::FORBIDDEN, "缺少文件管理请求标识"));
     }
     Ok(next.run(request).await)
 }
@@ -122,7 +121,7 @@ pub(crate) async fn require_auth(
     } else if app.auth.valid_bearer(request.headers()) {
         Ok(next.run(request).await)
     } else {
-        Err(Error(
+        Err(Error::new(
             StatusCode::UNAUTHORIZED,
             if *request.method() == Method::GET {
                 "请先登录或重新登录"
@@ -135,7 +134,7 @@ pub(crate) async fn require_auth(
 
 pub(crate) async fn login(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Response> {
     if !app.auth.valid_bearer(&headers) {
-        return Err(Error(StatusCode::UNAUTHORIZED, "访问令牌不正确"));
+        return Err(Error::new(StatusCode::UNAUTHORIZED, "访问令牌不正确"));
     }
     let id = random_id()?;
     let value = app.auth.set_cookie(&id, SESSION_TTL.as_secs())?;

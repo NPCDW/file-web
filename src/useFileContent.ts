@@ -1,6 +1,6 @@
 import { computed, onUnmounted, reactive, ref, shallowRef, watch } from 'vue'
 import type { Ref } from 'vue'
-import { api, ApiError, messageOf, pathUrl } from './api.ts'
+import { api, ApiError, messageOf, writeNotice, writeOutcome, pathUrl } from './api.ts'
 import type { Entry, Settings } from './api.ts'
 import { formatSize, routeEntry, textLimit } from './files.ts'
 import type { OpenIntent } from './files.ts'
@@ -104,7 +104,7 @@ export function useFileContent(options: {
   async function saveEditor() {
     const panel = dialog.value
     const limits = settings.value?.preferences
-    if (!limits || panel?.kind !== 'editor' || panel.saving || panel.discard || panel.version === null || !hasChanges(panel)) return
+    if (!limits || panel?.kind !== 'editor' || panel.saving || panel.writeBlocked || panel.discard || panel.version === null || !hasChanges(panel)) return
     const size = new Blob([panel.text]).size
     const limit = textLimit(limits.maxBytes)
     if (size > limit) { panel.error = `文本不能超过 ${formatSize(limit)}。请缩短内容后重试。`; return }
@@ -124,7 +124,11 @@ export function useFileContent(options: {
       }
     } catch (reason) {
       if (revision !== currentRevision()) return
-      panel.error = reason instanceof ApiError && reason.status === 409
+      panel.writeBlocked = writeOutcome(reason) !== 'notApplied'
+      if (panel.writeBlocked) {
+        panel.error = writeNotice(reason, [panel.entry.path]) + ' 请保留编辑内容，关闭后重新打开文件核对。'
+        if (dialog.value === panel) refresh()
+      } else panel.error = reason instanceof ApiError && reason.status === 409
         ? '文件已有更新，未覆盖服务器版本。请复制当前编辑内容后重新打开文件。' : messageOf(reason)
     } finally {
       if (revision === currentRevision()) panel.saving = false

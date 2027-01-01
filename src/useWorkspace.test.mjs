@@ -371,6 +371,35 @@ test('an interrupted folder upload reports pending directories and files by rela
   assert.equal(workspace.uploadReport.value.skipped.length, 3)
 })
 
+for (const published of ['root', 'root/sub', 'root/sub/one.txt']) {
+  test('folder upload continues after publication warning for ' + published + ' and counts it once', async t => {
+    const workspace = await fixture(t)
+    function failAfterPublishing(path) {
+      if (path === from + '/' + published) throw new ApiError(500, '同步失败', 'postCommitCheckFailed', 'published', [path])
+    }
+    api.create.mock.mockImplementation(async path => {
+      failAfterPublishing(path)
+      return entry(path, 'directory')
+    })
+    api.upload.mock.mockImplementation(async path => {
+      failAfterPublishing(path)
+      return entry(path)
+    })
+    const files = ['root/sub/one.txt', 'root/sub/two.txt'].map(path => {
+      const file = new File(['text'], path.split('/').at(-1))
+      return Object.defineProperty(file, 'webkitRelativePath', { value: path })
+    })
+    await workspace.uploadFolder(files)
+    assert.deepEqual(calls('create').map(([path]) => path), [from + '/root', from + '/root/sub'])
+    assert.deepEqual(calls('upload').map(([path]) => path), [from + '/root/sub/one.txt', from + '/root/sub/two.txt'])
+    assert.deepEqual(workspace.uploadReport.value, {
+      summary: '成功 3 项，已发布但有异常 1 项，失败 0 项，未执行 0 项', skipped: [],
+    })
+    assert.equal(workspace.uploadFailures.value.length, 1)
+    assert.ok(workspace.uploadFailures.value[0].includes('/' + from + '/' + published))
+  })
+}
+
 test('a failed delete refreshes the parent listing before reporting the error', async t => {
   const workspace = await fixture(t)
   api.remove.mock.mockImplementation(async () => { throw new ApiError(403, '不能删除') })
@@ -834,7 +863,7 @@ test('partial failures and unknown writes retain results, stop appropriately and
     assert.equal(panel.outcomes[0].destination, destination(link))
     if (status === 0) {
       assert.match(panel.error, /不会自动重试/)
-      assert.match(panel.outcomes[1].error, /未能确认服务端结果/)
+      assert.match(panel.outcomes[1].error, /结果未确认/)
     } else {
       assert.equal(panel.outcomes[1].error, error)
     }

@@ -31,12 +31,20 @@ export function useWorkspaceSelection(
     return indices.sort((a, b) => a - b).map(index => entries[index]).concat(pending)
   })
   const selectedCount = computed(() => paths.value.size)
+  const selectionReady = computed(() => {
+    visible().length // Depend on both replacement and continuation of the snapshot.
+    return !selectingAll.value && [...paths.value].every(path => positions.has(path))
+  })
   const allSelected = computed(() => complete() && selectedCount.value > 0 && selectedCount.value === totalCount())
   const someSelected = computed(() => selectedCount.value > 0 && !allSelected.value)
 
-  function clearSelection() {
+  function cancelSelectAll() {
     selectionRevision++
     selectingAll.value = false
+  }
+
+  function clearSelection() {
+    cancelSelectAll()
     knownEntries.clear()
     if (paths.value.size) paths.value = new Set()
   }
@@ -69,6 +77,7 @@ export function useWorkspaceSelection(
     if (!valid()) return
     const entry = entryFor(path)
     if (checked && !entry) return
+    cancelSelectAll()
     const next = new Set(paths.value)
     if (checked && entry) {
       knownEntries.set(path, entry)
@@ -83,6 +92,7 @@ export function useWorkspaceSelection(
 
   function replaceSelection(nextPaths: Iterable<string>) {
     if (!valid()) return
+    cancelSelectAll()
     const next = new Set<string>()
     for (const path of nextPaths) {
       const entry = entryFor(path) ?? knownEntries.get(path)
@@ -102,12 +112,12 @@ export function useWorkspaceSelection(
   }
 
   async function selectAll(loadAll: (isCurrent: () => boolean) => Promise<boolean>) {
-    if (selectingAll.value) return false
+    if (!valid() || selectingAll.value) return false
     const revision = ++selectionRevision
     const isCurrent = () => revision === selectionRevision
     selectingAll.value = true
     try {
-      if (!await loadAll(isCurrent) || !isCurrent()) return false
+      if (!await loadAll(isCurrent) || !isCurrent() || !valid()) return false
       selectVisible(true)
       return true
     } finally {
@@ -115,5 +125,12 @@ export function useWorkspaceSelection(
     }
   }
 
-  return { entryFor, selectAll, selectingAll, selectedEntries, selectedCount, allSelected, someSelected, isSelected: (path: string) => paths.value.has(path), toggleSelection, replaceSelection, selectVisible, clearSelection }
+  function matchesSelection(items: readonly { path: string; kind?: Entry['kind'] }[]) {
+    return selectionReady.value && valid() && items.length === paths.value.size && new Set(items.map(item => item.path)).size === items.length && items.every(item => {
+      const current = entryFor(item.path)
+      return paths.value.has(item.path) && current && (!item.kind || current.kind === item.kind)
+    })
+  }
+
+  return { matchesSelection, selectionReady, entryFor, selectAll, selectingAll, selectedEntries, selectedCount, allSelected, someSelected, isSelected: (path: string) => paths.value.has(path), toggleSelection, replaceSelection, selectVisible, clearSelection }
 }

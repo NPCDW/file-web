@@ -76,7 +76,7 @@ pub(super) fn same_directory(a: &OwnedFd, b: &OwnedFd) -> Result<bool> {
 
 fn staging_error(err: Errno) -> Error {
     match err {
-        Errno::ACCESS | Errno::PERM | Errno::ROFS | Errno::NOTDIR | Errno::LOOP => Error(
+        Errno::ACCESS | Errno::PERM | Errno::ROFS | Errno::NOTDIR | Errno::LOOP => Error::new(
             StatusCode::FORBIDDEN,
             "无法使用挂载根下的暂存目录，请检查目录类型、服务用户和 0700 权限",
         ),
@@ -107,6 +107,14 @@ pub(crate) struct Temp {
 
 impl Temp {
     pub(super) fn new(to: &Destination, directory: bool) -> Result<Self> {
+        Self::create(to, directory, true)
+    }
+
+    pub(super) fn for_text_replacement(to: &Destination) -> Result<Self> {
+        Self::create(to, false, false)
+    }
+
+    fn create(to: &Destination, directory: bool, inherit: bool) -> Result<Self> {
         // Open a distinct file description: dup of the managed root would keep its
         // flock alive for the whole process. MoveSource probes this lock before removal.
         let target = fs::openat(&to.parent, c".", dir_flags(), Mode::empty())?;
@@ -119,7 +127,7 @@ impl Temp {
         fs::flock(&target, FlockOperation::NonBlockingLockShared)
             .map_err(|_| Error::conflict("无法锁定目标目录，请稍后重试"))?;
         let parent = match open_staging(&to.mount_root, &to.temp_dir) {
-            Err(Error(StatusCode::NOT_FOUND, _)) => {
+            Err(error) if error.0 == StatusCode::NOT_FOUND => {
                 match fs::mkdirat(&to.mount_root, &to.temp_dir, Mode::RWXU) {
                     Ok(()) | Err(Errno::EXIST) => (),
                     Err(err) => return Err(staging_error(err)),
@@ -131,7 +139,11 @@ impl Temp {
         fs::flock(&parent, FlockOperation::NonBlockingLockShared)
             .map_err(|_| Error::conflict("无法锁定挂载根下的暂存目录，请稍后重试"))?;
         let name = CString::new(random_id()?).map_err(|_| Error::internal())?;
-        let (parent, workspace) = staging_parent(parent, &target, &name)?;
+        let (parent, workspace) = if inherit {
+            staging_parent(parent, &target, &name)?
+        } else {
+            (parent, None)
+        };
         Ok(Self {
             target,
             parent,
@@ -161,14 +173,46 @@ impl Temp {
 
     pub(super) fn commit(self, dest: &CStr, path: &str) -> Result<Entry> {
         self.rename(dest, RenameFlags::NOREPLACE)?;
-        entry_at(&self.target, dest, path)
+        self.sync(path)?;
+        entry_at(&self.target, dest, path).map_err(|error| error.published(path))
     }
 
     pub(super) fn rename(&self, dest: &CStr, flags: RenameFlags) -> rustix::io::Result<()> {
         fs::renameat_with(&self.parent, &self.name, &self.target, dest, flags)?;
         self.active.set(false);
-        fs::fsync(&self.target)?;
-        fs::fsync(&self.parent)
+        Ok(())
+    }
+
+    pub(super) fn sync(&self, path: &str) -> Result<()> {
+        sync_published(path, || {
+            let target = fs::fsync(&self.target);
+            let stage = fs::fsync(&self.parent);
+            target.and(stage)
+        })
+    }
+}
+
+pub(super) fn sync_published(
+    path: &str,
+    sync: impl FnOnce() -> rustix::io::Result<()>,
+) -> Result<()> {
+    sync().map_err(|error| Error::from(error).published(path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::WriteOutcome;
+
+    #[test]
+    fn a_post_publication_sync_failure_identifies_the_installed_path() {
+        let error = sync_published("folder/file.txt", || Err(Errno::IO)).unwrap_err();
+        assert_eq!(error.0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(error.outcome(), Some(WriteOutcome::Published));
+        assert_eq!(
+            error.detail(),
+            ("postCommitCheckFailed", &["folder/file.txt".to_owned()][..])
+        );
     }
 }
 
@@ -271,7 +315,7 @@ fn staging_parent(
         fs::fchmod(&dir, Mode::RWXU)?;
     }
     if inherited_group(&dir)? != group {
-        return Err(Error(
+        return Err(Error::new(
             StatusCode::FORBIDDEN,
             "暂存项目无法继承目标目录的用户组",
         ));

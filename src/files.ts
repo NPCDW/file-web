@@ -66,12 +66,18 @@ export function previewPage(text: string, index: number) {
 export const joinPath = (directory: string, name: string) => directory ? `${directory}/${name}` : name
 export const parentPath = (path: string) => path.substring(0, path.lastIndexOf('/'))
 
+const pathEncoder = new TextEncoder()
+
 export function validatePath(path: string) {
   if (!path) return '请输入名称或目标路径。'
   if (path.includes('\\') || path.includes('\0')) return '路径不能包含反斜杠或空字符。'
-  if (path.split('/').some(segment => !segment || segment === '.' || segment === '..')) {
+  const segments = path.split('/')
+  if (segments.some(segment => !segment || segment === '.' || segment === '..')) {
     return '请使用相对路径，不能包含空路径段、「.」或「..」。'
   }
+  if (segments.length > 128 || pathEncoder.encode(path).length > 4095) return '路径超出长度或层级限制。'
+  if (segments.some(segment => pathEncoder.encode(segment).length > 255)) return '名称不能超过 255 个 UTF-8 字节。'
+  if (segments.some(segment => segment.startsWith('.file-web-tmp-'))) return '名称不能使用保留的暂存前缀。'
   return ''
 }
 

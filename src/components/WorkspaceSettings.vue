@@ -27,8 +27,9 @@ const envNames: Record<StartupField, string> = {
   uploadLimit: 'FILE_WEB_UPLOAD_LIMIT', secureCookies: 'FILE_WEB_SECURE_COOKIE', token: 'FILE_WEB_TOKEN',
 }
 const locked = (key: StartupField) => props.settings.overridden.includes(key)
-function startupDraft({ root, webRoot, bind, uploadLimit, secureCookies }: Settings) {
-  return { root, webRoot, bind, uploadLimit: String(uploadLimit), secureCookies }
+const startupLocked = computed(() => locked('token') && locked('secureCookies') && locked('uploadLimit'))
+function startupDraft({ uploadLimit, secureCookies }: Settings) {
+  return { uploadLimit: String(uploadLimit), secureCookies }
 }
 const startup = reactive(startupDraft(props.settings))
 const newToken = ref('')
@@ -53,15 +54,10 @@ function resetStartupFeedback() {
 }
 
 async function saveStartup() {
-  if (props.saving || startupSaving.value) return
+  if (props.saving || startupSaving.value || startupLocked.value) return
   resetStartupFeedback()
   const { settings } = props
   const changes: SettingsPatch = {}
-  for (const { key, label } of startupFields) {
-    if (locked(key) || startup[key] === settings[key]) continue
-    if (!startup[key].trim()) { startupError.value = `请输入${label}。`; return }
-    changes[key] = startup[key]
-  }
   if (!locked('uploadLimit') && startup.uploadLimit !== String(settings.uploadLimit)) {
     const input = startup.uploadLimit.trim()
     const bytes = Number(input)
@@ -172,13 +168,13 @@ async function savePreferences() {
 
     <section class="file-panel settings-panel" aria-labelledby="startup-heading">
       <h2 id="startup-heading">服务器启动参数</h2>
-      <p>启动参数在服务重启后生效。由环境变量覆盖的项目为只读。</p>
+      <p>启动参数在服务重启后生效。文件根目录、网页资源目录与监听地址通过 YAML 或环境变量配置。</p>
       <p v-if="settings.pendingRestart" class="notice notice-warning" role="status"><AlertCircle :size="18" />已保存的启动参数尚未生效，请重启服务。</p>
       <form class="settings-form" novalidate @input="resetStartupFeedback" @submit.prevent="saveStartup">
         <div class="settings-fields">
           <div v-for="field in startupFields" :key="field.key">
-            <label :for="`startup-${field.key}`">{{ field.label }}<span v-if="locked(field.key)" class="settings-lock" :title="envNames[field.key]">环境变量覆盖 · 只读</span></label>
-            <input :id="`startup-${field.key}`" v-model="startup[field.key]" :placeholder="field.placeholder" :readonly="locked(field.key)" :disabled="saving" autocomplete="off" spellcheck="false" />
+            <label :for="`startup-${field.key}`">{{ field.label }}<span class="settings-lock" :title="envNames[field.key]">{{ locked(field.key) ? envNames[field.key] : 'config/config.yml' }} · 只读</span></label>
+            <input :id="`startup-${field.key}`" :value="settings[field.key]" readonly autocomplete="off" spellcheck="false" />
           </div>
           <div>
             <label for="startup-upload">单个文件上传上限（字节）<span v-if="locked('uploadLimit')" class="settings-lock" :title="envNames.uploadLimit">环境变量覆盖 · 只读</span></label>
@@ -200,7 +196,7 @@ async function savePreferences() {
         </div>
         <p v-if="startupError" class="notice notice-error" role="alert">{{ startupError }}</p>
         <div class="settings-actions">
-          <button type="submit" class="button button-primary" :disabled="saving || settings.overridden.length === Object.keys(envNames).length"><LoaderCircle v-if="startupSaving" :size="16" class="spin" /><Save v-else :size="16" />{{ startupSaving ? '正在保存…' : '保存启动参数' }}</button>
+          <button type="submit" class="button button-primary" :disabled="saving || startupSaving || startupLocked"><LoaderCircle v-if="startupSaving" :size="16" class="spin" /><Save v-else :size="16" />{{ startupSaving ? '正在保存…' : '保存启动参数' }}</button>
           <span v-if="startupStatus" class="form-hint" role="status">{{ startupStatus }}</span>
         </div>
       </form>

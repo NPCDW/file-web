@@ -5,6 +5,7 @@ declare module 'monaco-editor/esm/vs/editor/editor.api' {
 }
 
 declare module 'monaco-editor/esm/vs/language/*/monaco.contribution' {}
+declare module 'monaco-editor/esm/vs/editor/editor.all.js' {}
 
 interface MonacoWorkerEnvironment {
   getWorker(workerId: string, label: string): Worker

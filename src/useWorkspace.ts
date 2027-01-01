@@ -1,4 +1,4 @@
-import { computed, ref, shallowRef } from 'vue'
+import { computed, ref, shallowRef, watch } from 'vue'
 import { useArchiveDialog } from './useArchive.ts'
 import { useDirectoryListing } from './useDirectoryListing.ts'
 import { useFileContent } from './useFileContent.ts'
@@ -62,6 +62,12 @@ export function useWorkspace() {
     () => entries.value, () => path.value, () => active() && !listError.value,
     () => !loading.value && !nextCursor.value, () => totalEntries.value,
   )
+  // Restore selected paths from later pages of the new snapshot after a re-sort or refresh.
+  watch(loading, pending => {
+    if (!pending && !selection.selectionReady.value && !selection.selectingAll.value) {
+      void listing.loadAll(() => !selection.selectionReady.value && !selection.selectingAll.value)
+    }
+  })
   const { confirmDiscard, endSession: endContentSession, restoreDraft, ...content } = useFileContent({
     dialog, settings: settings.settings, revision, flash,
     openDirectory: target => { void listing.load(target) }, refresh: listing.refresh,

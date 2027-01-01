@@ -701,10 +701,12 @@ async fn create_save_copy_move_and_delete_without_overwriting() {
     let new_version = json_body(response).await["version"].clone();
     assert!(new_version.is_string());
     assert_ne!(new_version, current["version"]);
-    assert_eq!(
-        fixture.call("PUT", "/api/text", Some(saved)).await.status(),
-        StatusCode::CONFLICT
-    );
+    let stale = fixture.call("PUT", "/api/text", Some(saved)).await;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    let stale = json_body(stale).await;
+    assert_eq!(stale["code"], "versionConflict");
+    assert_eq!(stale["outcome"], "notApplied");
+    assert_eq!(stale["paths"], json!(["documents/hello world.md"]));
     assert_eq!(
         json_body(fixture.call("GET", endpoint, None).await).await["text"],
         "你好\n"

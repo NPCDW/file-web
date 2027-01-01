@@ -9,9 +9,9 @@ type Surface = { entry: Entry; loading: boolean; error: string }
 export type Details = Surface & { kind: 'details' }
 type Content = Surface & { gated: boolean }
 export type Preview = Content & { kind: 'preview'; text: string; page: number }
-export type Editor = Content & { kind: 'editor'; asText: boolean; text: string; savedText: string; version: string | null; saving: boolean; discard: boolean }
-export type OperationForm = { kind: 'operation'; mode: Exclude<Operation, TransferMode>; directory: string; entry?: Entry; value: string; pending: boolean; error: string }
-export type DeleteForm = { kind: 'delete'; entry: Entry; pending: boolean; error: string }
+export type Editor = Content & { kind: 'editor'; asText: boolean; text: string; savedText: string; version: string | null; saving: boolean; discard: boolean; writeBlocked?: boolean }
+export type OperationForm = { kind: 'operation'; mode: Exclude<Operation, TransferMode>; directory: string; entry?: Entry; value: string; pending: boolean; error: string; writeBlocked?: boolean }
+export type DeleteForm = { kind: 'delete'; entry: Entry; pending: boolean; error: string; writeBlocked?: boolean }
 type BatchProgress = { name: string; done: number; total: number; copied?: number }
 export type BatchForm = {
   kind: 'batch'; entries: Entry[]; pending: boolean; error: string

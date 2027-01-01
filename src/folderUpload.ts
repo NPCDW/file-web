@@ -1,3 +1,4 @@
+import { writeOutcome } from './api.ts'
 import { joinPath, parentPath, validatePath } from './files.ts'
 import type { FolderFiles } from './uploadSelection.ts'
 
@@ -11,7 +12,6 @@ interface FolderUploadHandlers {
 }
 
 function planFolderUpload(destination: string, files: readonly File[]) {
-  const encoder = new TextEncoder()
   const directories = new Set<string>()
   const seen = new Set<string>()
   const seenDirectories = new Set<string>()
@@ -22,9 +22,7 @@ function planFolderUpload(destination: string, files: readonly File[]) {
   for (const name of providedDirectories) {
     const parts = name.split('/')
     const path = joinPath(destination, name)
-    const segments = path.split('/')
-    if (validatePath(name) || validatePath(path) || encoder.encode(path).length > 4095 || segments.length > 128
-      || segments.some(part => part.startsWith('.file-web-tmp-') || encoder.encode(part).length > 255)) {
+    if (validatePath(name) || validatePath(path)) {
       throw new Error('文件夹路径无效或过长：' + name)
     }
     root ??= parts[0]
@@ -39,9 +37,7 @@ function planFolderUpload(destination: string, files: readonly File[]) {
     const parts = name?.split('/') ?? []
     if (parts.length < 2 || parts.at(-1) !== file.name) throw new Error('浏览器未提供有效的文件夹相对路径。')
     const path = joinPath(destination, name)
-    const segments = path.split('/')
-    if (validatePath(name) || validatePath(path) || encoder.encode(path).length > 4095 || segments.length > 128
-      || segments.some(part => part.startsWith('.file-web-tmp-') || encoder.encode(part).length > 255)) {
+    if (validatePath(name) || validatePath(path)) {
       throw new Error(`文件路径无效或过长：${name}`)
     }
     root ??= parts[0]
@@ -70,6 +66,8 @@ export async function uploadFolderContents(destination: string, files: readonly 
   let done = 0
   let created = 0
   let uploaded = 0
+  let rootAvailable = false
+  let stop = false
 
   for (const name of directories) {
     if (!handlers.active()) break
@@ -81,15 +79,22 @@ export async function uploadFolderContents(destination: string, files: readonly 
     }
     try {
       await handlers.create(joinPath(destination, name))
+      if (name === root) rootAvailable = true
       created++
     } catch (reason) {
       if (!handlers.active()) break
       handlers.failure(name, reason)
-      if (name === root) break
+      const outcome = writeOutcome(reason)
+      if (outcome === 'published') {
+        if (name === root) rootAvailable = true
+        continue
+      }
+      if (outcome === 'partial' || outcome === 'unknown') { stop = true; break }
       failed.add(name)
+      if (name === root) break
     }
   }
-  if (created) {
+  if (!stop && rootAvailable) {
     for (const { file, name } of uploads) {
       if (!handlers.active()) break
       handlers.progress({ phase: 'file', name, done: done++, total })
@@ -104,6 +109,8 @@ export async function uploadFolderContents(destination: string, files: readonly 
       } catch (reason) {
         if (!handlers.active()) break
         handlers.failure(name, reason)
+        const outcome = writeOutcome(reason)
+        if (outcome === 'partial' || outcome === 'unknown') break
       }
     }
   }

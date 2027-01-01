@@ -23,7 +23,7 @@ impl CopyStats {
         if destination.split('/').count() + self.max_depth > MAX_DEPTH
             || destination.len() + self.max_suffix_bytes > MAX_PATH
         {
-            return Err(Error(
+            return Err(Error::new(
                 StatusCode::BAD_REQUEST,
                 "复制后的子项路径超限，请选择更浅的目录或缩短名称",
             ));
@@ -451,7 +451,7 @@ fn copy_node(pinned: &OwnedFd, stat: &Stat, target: &OwnedFd, name: &CStr) -> Re
         dev,
     )
     .map_err(|err| match err {
-        Errno::PERM | Errno::ACCESS => Error(
+        Errno::PERM | Errno::ACCESS => Error::new(
             StatusCode::FORBIDDEN,
             "服务权限或目标文件系统不允许创建此类节点",
         ),

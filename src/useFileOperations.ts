@@ -1,6 +1,6 @@
 import { computed, reactive } from 'vue'
 import type { Ref } from 'vue'
-import { api, ApiError, messageOf } from './api.ts'
+import { api, ApiError, messageOf, writeNotice, writeOutcome } from './api.ts'
 import type { Entry, TransferMode, TransferPolicy } from './api.ts'
 import { joinPath, navigationPath, parentPath, validateName } from './files.ts'
 import { canMoveEntries, isAncestorDirectory } from './useEntryDrag.ts'
@@ -17,7 +17,7 @@ export function useFileOperations(options: {
   dialog: DialogRef
   dialogBusy: Ref<boolean>
   listing: Pick<ReturnType<typeof useDirectoryListing>, 'path' | 'loading' | 'listError' | 'load' | 'loadStorage' | 'refresh'>
-  selection: Pick<ReturnType<typeof useWorkspaceSelection>, 'entryFor' | 'selectedEntries' | 'selectedCount' | 'isSelected' | 'clearSelection'>
+  selection: Pick<ReturnType<typeof useWorkspaceSelection>, 'entryFor' | 'selectedEntries' | 'matchesSelection' | 'selectionReady' | 'clearSelection'>
   active(): boolean
   revision(): number
   expireSession(notice: string): void
@@ -45,7 +45,7 @@ export function useFileOperations(options: {
 
   async function submitOperation() {
     const panel = dialog.value
-    if (panel?.kind !== 'operation' || panel.pending) return
+    if (panel?.kind !== 'operation' || panel.pending || panel.writeBlocked) return
     const form = panel.mode
     const value = panel.value
     panel.error = validateName(value)
@@ -63,7 +63,12 @@ export function useFileOperations(options: {
       flash(`${operationLabel[form]}成功：${result.name}`)
       refreshDirectory()
     } catch (reason) {
-      panel.error = reason instanceof ApiError && reason.status === 409 ? `目标已存在，没有覆盖原文件。 ${reason.message}` : messageOf(reason)
+      if (dialog.value !== panel) return
+      panel.writeBlocked = writeOutcome(reason) !== 'notApplied'
+      if (panel.writeBlocked) {
+        panel.error = writeNotice(reason, entry ? [destination, entry.path] : [destination])
+        refreshDirectory()
+      } else panel.error = reason instanceof ApiError && reason.status === 409 ? `目标已存在，没有覆盖原文件。 ${reason.message}` : messageOf(reason)
     } finally {
       panel.pending = false
     }
@@ -75,7 +80,7 @@ export function useFileOperations(options: {
 
   async function confirmDelete() {
     const panel = dialog.value
-    if (panel?.kind !== 'delete' || panel.pending) return
+    if (panel?.kind !== 'delete' || panel.pending || panel.writeBlocked) return
     panel.pending = true
     panel.error = ''
     try {
@@ -85,7 +90,9 @@ export function useFileOperations(options: {
       flash(`已删除：${panel.entry.name}`)
       refreshDirectory()
     } catch (reason) {
-      panel.error = messageOf(reason) + ' 删除可能只完成了一部分，已刷新当前目录，请检查文件状态。'
+      if (dialog.value !== panel) return
+      panel.writeBlocked = writeOutcome(reason) !== 'notApplied'
+      panel.error = writeNotice(reason, [panel.entry.path])
       if (active() && dialog.value === panel && path.value === parentPath(panel.entry.path)) refreshDirectory()
     } finally {
       panel.pending = false
@@ -94,7 +101,7 @@ export function useFileOperations(options: {
 
   function startBatch(mode: BatchMode) {
     const selected = selection.selectedEntries.value
-    if (!active() || loading.value || listError.value || !selected.length || dialogBusy.value) return
+    if (!active() || loading.value || listError.value || !selected.length || !selection.selectionReady.value || dialogBusy.value) return
     if (mode !== 'delete') {
       startTransfer(mode, selected, true)
       return
@@ -106,7 +113,7 @@ export function useFileOperations(options: {
     const panel = dialog.value
     if (panel?.kind !== 'batch' || panel.pending || panel.outcomes || !active() || loading.value) return
     panel.error = ''
-    if (listError.value || panel.entries.some(entry => !selection.isSelected(entry.path))) {
+    if (listError.value || !selection.matchesSelection(panel.entries)) {
       panel.error = '部分项目已不可用，请关闭后重新选择。'
       return
     }
@@ -125,7 +132,7 @@ export function useFileOperations(options: {
       options.expireSession(` 批量操作已停止：${batchSummary(outcomes)}。`)
       return
     }
-    if (stop === 'unknown') panel.error = '请求中断，已停止后续操作，不会自动重试。'
+    if (stop === 'unknown' || stop === 'partial') panel.error = '已停止后续操作，不会自动重试。请核对实际文件后再操作。'
     panel.outcomes = outcomes
     panel.pending = false
     selection.clearSelection()
@@ -143,7 +150,7 @@ export function useFileOperations(options: {
     if ((!ancestor && selection.entryFor(target.path)?.kind !== target.kind) || moving.length !== items.length) return
     if (!canMoveEntries(moving, target) || new Set(moving.map(entry => entry.path)).size !== moving.length) return
     if (!batch && moving.length !== 1) return
-    if (batch && (selection.selectedCount.value !== moving.length || moving.some(entry => !selection.isSelected(entry.path)))) return
+    if (batch && (!selection.matchesSelection(moving))) return
     startTransfer('move', moving, batch, target.path, true)
     await submitTransfer()
   }
@@ -159,7 +166,7 @@ export function useFileOperations(options: {
     const panel = dialog.value
     if (panel?.kind !== 'transfer' || panel.pending || panel.checks.length || panel.outcomes || !active()) return
     panel.error = ''
-    if (panel.batch && (listError.value || panel.entries.some(entry => !selection.isSelected(entry.path)))) {
+    if (panel.batch && (listError.value || !selection.matchesSelection(panel.entries))) {
       panel.error = '部分项目已不可用，请关闭后重新选择。'
       return
     }
@@ -196,6 +203,10 @@ export function useFileOperations(options: {
   }
 
   async function executeTransfer(panel: TransferForm) {
+    if (panel.batch && (loading.value || !selection.matchesSelection(panel.entries))) {
+      panel.error = '部分项目已不可用，请关闭后重新选择。'
+      return
+    }
     const isCurrent = () => active() && dialog.value === panel
     panel.pending = true
     const result = await runCheckedTransfers(panel.checks, {
@@ -232,9 +243,11 @@ export function useFileOperations(options: {
       options.expireSession(` 操作已停止：${batchSummary(outcomes)}。`)
       return
     }
-    if (stop === 'unknown') panel.error = '请求中断，已停止后续操作，不会自动重试。'
+    if (stop === 'unknown' || stop === 'partial') panel.error = '已停止后续操作，不会自动重试。请核对实际文件后再操作。'
     panel.outcomes = outcomes
-    if (outcomes.some(item => item.state === 'succeeded')) void loadStorage(true)
+    if (outcomes.some(item => item.state === 'succeeded' || item.state === 'published' || item.state === 'partial' || item.state === 'unknown')) {
+      void loadStorage(true)
+    }
     if (panel.batch) selection.clearSelection()
     if (panel.dropped && outcomes.every(item => item.state === 'succeeded')) {
       flash(`已移动 ${outcomes.length} 项到 ${panel.directory}。`)

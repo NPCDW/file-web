@@ -254,7 +254,7 @@ fn traverse(
         check_time(deadline).map_err(archive_io)?;
         let data = match entry {
             ArchiveEntry::File(file, size) => {
-                remaining = remaining.checked_sub(size).ok_or(Error(
+                remaining = remaining.checked_sub(size).ok_or(Error::new(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "归档源文件总大小超过服务器上限",
                 ))?;
@@ -323,11 +323,11 @@ fn check_time(deadline: Instant) -> io::Result<()> {
 
 fn archive_io(error: io::Error) -> Error {
     match error.kind() {
-        io::ErrorKind::StorageFull => Error(
+        io::ErrorKind::StorageFull => Error::new(
             StatusCode::INSUFFICIENT_STORAGE,
             "归档超过暂存空间上限或服务器磁盘空间不足",
         ),
-        io::ErrorKind::TimedOut => Error(StatusCode::REQUEST_TIMEOUT, "准备归档超时"),
+        io::ErrorKind::TimedOut => Error::new(StatusCode::REQUEST_TIMEOUT, "准备归档超时"),
         io::ErrorKind::UnexpectedEof => Error::conflict("源文件在归档期间缩短，请重试"),
         _ => error.into(),
     }

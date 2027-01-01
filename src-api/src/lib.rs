@@ -25,7 +25,7 @@ use tower_http::services::ServeDir;
 use archives::Archives;
 use auth::Auth;
 use config::{ConfigStore, Overrides};
-use error::{Error, Result};
+use error::{Error, Result, WriteOutcome};
 use files::{CopyProgress, Files};
 
 pub struct Settings {
@@ -98,7 +98,7 @@ impl App {
             let config = self
                 .config
                 .as_ref()
-                .ok_or(Error(StatusCode::NOT_FOUND, "未启用配置文件"))?;
+                .ok_or(Error::new(StatusCode::NOT_FOUND, "未启用配置文件"))?;
             action(config)
         })
         .await
@@ -119,11 +119,16 @@ impl App {
         action: impl FnOnce(&Files) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let guard = self.writes.clone().lock_owned().await;
-        self.read(move |files| {
+        tokio::task::spawn_blocking(move || {
             let _guard = guard;
-            action(files)
+            action(&self.files).map_err(Error::before_write)
         })
         .await
+        .map_err(|_| {
+            Error::internal()
+                .code("writeResultUnknown")
+                .write(WriteOutcome::Unknown, [])
+        })?
     }
 }
 
@@ -166,7 +171,7 @@ pub fn router(app: Arc<App>) -> Router {
             auth::require_auth,
         ))
         .route("/login", axum::routing::post(auth::login))
-        .fallback(|| async { Error(StatusCode::NOT_FOUND, "接口不存在") })
+        .fallback(|| async { Error::new(StatusCode::NOT_FOUND, "接口不存在") })
         .layer(middleware::from_fn(auth::allow_mutation))
         .layer(middleware::from_fn(api_headers))
         .with_state(app.clone());

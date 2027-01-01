@@ -1,10 +1,10 @@
-import { ApiError, isUncertainResult, messageOf } from './api.ts'
+import { ApiError, messageOf, writeNotice, writeOutcome } from './api.ts'
 
 export type BatchMode = 'move' | 'copy' | 'delete'
 type BatchItem = { path: string; name: string }
 export type BatchResult = { path: string; itemCount?: number; changedPaths?: string[] }
 export type BatchOutcome = { path: string } & (
-  { state: 'succeeded'; destination?: string; itemCount?: number; changedPaths?: string[] } | { state: 'skipped' } | { state: 'failed' | 'unknown'; error: string }
+  { state: 'succeeded'; destination?: string; itemCount?: number; changedPaths?: string[] } | { state: 'skipped' } | { state: 'failed' | 'unknown' | 'partial' | 'published'; error: string }
 )
 
 export const batchLabels: Record<BatchMode, string> = { move: '批量移动', copy: '批量复制', delete: '批量删除' }
@@ -22,7 +22,7 @@ export async function runBatch<T extends BatchItem>(items: readonly T[], handler
   let total = weighted ? items.reduce((sum, item) => sum + Math.max(1, weight(item)), 0) : items.length
   let done = 0
   let copied = 0
-  let stop: 'unauthorized' | 'unknown' | 'inactive' | null = null
+  let stop: 'unauthorized' | 'unknown' | 'partial' | 'inactive' | null = null
   for (const item of items) {
     if (!handlers.active()) { stop = 'inactive'; break }
     const { path, name } = item
@@ -50,10 +50,13 @@ export async function runBatch<T extends BatchItem>(items: readonly T[], handler
       copied += itemWeight
     } catch (reason) {
       const status = reason instanceof ApiError ? reason.status : undefined
-      if (isUncertainResult(reason)) {
-        outcomes.push({ path, state: 'unknown', error: '未能确认服务端结果；请检查实际文件状态后再决定是否重试。' })
-        stop = 'unknown'
-        break
+      const state = writeOutcome(reason)
+      if (state !== 'notApplied') {
+        outcomes.push({ path, state, error: writeNotice(reason) })
+        if (state !== 'published') { stop = state; break }
+        done += itemWeight
+        copied += itemWeight
+        continue
       }
       const error = handlers.failure ? handlers.failure(reason)
         : status === 409 ? `目标冲突，未覆盖已有项目。 ${messageOf(reason)}` : messageOf(reason)
@@ -69,13 +72,15 @@ export async function runBatch<T extends BatchItem>(items: readonly T[], handler
 }
 
 export function batchSummary(outcomes: readonly BatchOutcome[]) {
-  const counts = { succeeded: 0, failed: 0, unknown: 0, skipped: 0 }
+  const counts = { succeeded: 0, failed: 0, unknown: 0, skipped: 0, partial: 0, published: 0 }
   for (const { state } of outcomes) counts[state]++
   return formatBatchCounts(counts)
 }
 
-export function formatBatchCounts(counts: Record<BatchOutcome['state'], number>) {
+export function formatBatchCounts(counts: Record<'succeeded' | 'failed' | 'unknown' | 'skipped', number> & Partial<Record<'published' | 'partial', number>>) {
   const summary = [`成功 ${counts.succeeded} 项`, `失败 ${counts.failed} 项`, `未执行 ${counts.skipped} 项`]
   if (counts.unknown) summary.splice(2, 0, `结果不明 ${counts.unknown} 项`)
+  if (counts.partial) summary.splice(2, 0, `部分完成 ${counts.partial} 项`)
+  if (counts.published) summary.splice(1, 0, `已发布但有异常 ${counts.published} 项`)
   return summary.join('，')
 }

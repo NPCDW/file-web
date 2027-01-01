@@ -34,6 +34,7 @@ export function useEntryDrag(
   directory: () => string = () => '',
   onStart?: () => void,
   entryFor: (path: string) => Entry | undefined = path => entries().find(entry => entry.path === path),
+  batchReady: () => boolean = () => true,
 ) {
   const targetPath = shallowRef<string>()
   const preview = shallowRef<EntryDragPreview>()
@@ -54,13 +55,14 @@ export function useEntryDrag(
 
   function canDrag(entry: Entry): boolean {
     if (!enabled() || !isCurrent(entry)) return false
-    return !batch() || (selectedKinds.value.get(entry.path) === entry.kind && selectionIsCurrent.value)
+    return !batch() || (batchReady() && selectedKinds.value.get(entry.path) === entry.kind && selectionIsCurrent.value)
   }
 
   function sourcesValid(current: NonNullable<typeof gesture>): boolean {
     if (!enabled() || current.batch !== batch() || current.directory !== directory()) return false
     if (!current.sources.every(isCurrent)) return false
     if (!current.batch) return true
+    if (!batchReady()) return false
     const items = selected()
     return items.length === current.sources.length
       && items.every((item, index) => sameEntry(item, current.sources[index]))
@@ -183,7 +185,7 @@ export function useEntryDrag(
     view.addEventListener('blur', cancel)
     view.addEventListener('keydown', keydown)
     element.addEventListener('lostpointercapture', pointerCancel)
-    stopWatching = watch([entries, () => entries().length, selected, batch, enabled, directory], cancel, {
+    stopWatching = watch([entries, () => entries().length, selected, batch, batchReady, enabled, directory], cancel, {
       flush: 'sync', deep: isReactive(entries()) || isReactive(selected()),
     })
   }

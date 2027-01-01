@@ -190,13 +190,20 @@ pub(crate) struct SettingsView {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct SettingsPatch {
-    bind: Option<String>,
-    root: Option<PathBuf>,
-    web_root: Option<PathBuf>,
+    #[serde(default, deserialize_with = "field_present")]
+    bind: bool,
+    #[serde(default, deserialize_with = "field_present")]
+    root: bool,
+    #[serde(default, deserialize_with = "field_present")]
+    web_root: bool,
     token: Option<String>,
     secure_cookies: Option<bool>,
     upload_limit: Option<u64>,
     preferences: Option<PreferencesPatch>,
+}
+
+fn field_present<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
+    serde::de::IgnoredAny::deserialize(d).map(|_| true)
 }
 
 #[derive(Deserialize)]
@@ -219,24 +226,24 @@ fn nullable_limit<'de, D: Deserializer<'de>>(
 }
 
 impl SettingsPatch {
+    pub fn validate_writable(&self) -> Result<()> {
+        if self.bind || self.root || self.web_root {
+            return Err(Error::new(
+                StatusCode::BAD_REQUEST,
+                "文件根目录、网页资源目录和监听地址只读，请通过 YAML 或环境变量配置",
+            )
+            .code("readOnlySettings"));
+        }
+        Ok(())
+    }
+
     fn apply(self, saved: &mut Config, env: &Overrides) -> Result<()> {
-        if (self.bind.is_some() && env.bind.is_some())
-            || (self.root.is_some() && env.root.is_some())
-            || (self.web_root.is_some() && env.web_root.is_some())
-            || (self.token.is_some() && env.token.is_some())
+        self.validate_writable()?;
+        if (self.token.is_some() && env.token.is_some())
             || (self.secure_cookies.is_some() && env.secure_cookies.is_some())
             || (self.upload_limit.is_some() && env.upload_limit.is_some())
         {
             return Err(Error::conflict("环境变量覆盖的设置不能在网页上修改"));
-        }
-        if let Some(value) = self.bind {
-            saved.bind = value;
-        }
-        if let Some(value) = self.root {
-            saved.root = value;
-        }
-        if let Some(value) = self.web_root {
-            saved.web_root = value;
         }
         if let Some(value) = self.token {
             saved.token = Some(value);
@@ -260,7 +267,7 @@ impl SettingsPatch {
             }
             if let Some(value) = patch.add_shortcut {
                 if validate_path(&value, false).is_err() || preferences.shortcuts.contains(&value) {
-                    return Err(Error(StatusCode::BAD_REQUEST, "快捷目录无效或已存在"));
+                    return Err(Error::new(StatusCode::BAD_REQUEST, "快捷目录无效或已存在"));
                 }
                 preferences.shortcuts.push(value);
             }
@@ -362,21 +369,17 @@ impl ConfigStore {
             Err(_) => (cached.clone(), true),
         };
         let previous = saved.clone();
-        let startup_changed = patch.bind.is_some()
-            || patch.root.is_some()
-            || patch.web_root.is_some()
-            || patch.token.is_some()
-            || patch.secure_cookies.is_some()
-            || patch.upload_limit.is_some();
+        let startup_changed =
+            patch.token.is_some() || patch.secure_cookies.is_some() || patch.upload_limit.is_some();
         patch.apply(&mut saved, &self.env)?;
         saved
             .preferences
             .validate()
-            .map_err(|_| Error(StatusCode::BAD_REQUEST, "预览和编辑大小限制或快捷目录无效"))?;
+            .map_err(|_| Error::new(StatusCode::BAD_REQUEST, "预览和编辑大小限制或快捷目录无效"))?;
         let view = match resolve(&self.base, &self.base.join("config"), &self.env, &saved) {
             Ok((runtime, _)) => self.describe_resolved(saved.clone(), runtime),
             Err(_) if !startup_changed => self.describe(saved.clone())?,
-            Err(message) => return Err(Error(StatusCode::BAD_REQUEST, message)),
+            Err(message) => return Err(Error::new(StatusCode::BAD_REQUEST, message)),
         };
         if repair {
             let backup = self
@@ -388,9 +391,9 @@ impl ConfigStore {
         if repair || saved != previous {
             write_config(&self.path, &saved, false).map_err(|err| {
                 if err.kind() == io::ErrorKind::InvalidInput {
-                    Error(StatusCode::BAD_REQUEST, "配置文件超过大小限制")
+                    Error::new(StatusCode::BAD_REQUEST, "配置文件超过大小限制")
                 } else {
-                    Error(StatusCode::INTERNAL_SERVER_ERROR, "无法写入配置文件")
+                    Error::new(StatusCode::INTERNAL_SERVER_ERROR, "无法写入配置文件")
                 }
             })?;
         }

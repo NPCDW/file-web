@@ -14,7 +14,9 @@ export type Settings = StartupSettings & {
   pendingRestart: boolean
   configError?: string
 }
-export type SettingsPatch = Partial<StartupSettings & { token: string; preferences: Partial<Preferences> & { addShortcut?: string; removeShortcut?: string } }>
+export type SettingsPatch = Partial<Pick<StartupSettings, 'secureCookies' | 'uploadLimit'> & {
+  token: string; preferences: Partial<Preferences> & { addShortcut?: string; removeShortcut?: string }
+}>
 
 export interface Entry {
   path: string
@@ -50,18 +52,41 @@ export type CopyResult = Entry & { itemCount: number; changedPaths: string[] }
 export type ArchiveFormat = 'zip' | 'tar.gz'
 export type ArchiveStatus = { state: 'preparing' } | { state: 'ready'; filename: string; expiresAt: number } | { state: 'failed'; error: string }
 
+export type WriteOutcome = 'notApplied' | 'published' | 'partial' | 'unknown'
+
 export class ApiError extends Error {
   readonly status: number
+  readonly code?: string
+  readonly outcome?: WriteOutcome
+  readonly paths: string[]
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, code?: string, outcome?: WriteOutcome, paths: string[] = []) {
     super(message)
     this.status = status
+    this.code = code
+    this.outcome = outcome
+    this.paths = paths
   }
 }
 
 export function isUncertainResult(reason: unknown) {
   return reason instanceof ApiError
-    && ([0, 408, 502, 504].includes(reason.status) || (reason.status >= 200 && reason.status < 300))
+    && (reason.outcome ? reason.outcome === 'unknown'
+      : [0, 408, 502, 504].includes(reason.status) || (reason.status >= 200 && reason.status < 300))
+}
+
+export function writeOutcome(reason: unknown): WriteOutcome {
+  return (reason instanceof ApiError && reason.outcome) || (isUncertainResult(reason) ? 'unknown' : 'notApplied')
+}
+
+export function writeNotice(reason: unknown, fallbackPaths: string[] = []) {
+  const outcome = writeOutcome(reason)
+  const paths = reason instanceof ApiError && reason.paths.length ? reason.paths : fallbackPaths
+  const check = paths.length ? ' 请核对实际路径：' + paths.map(path => '/' + path).join('、') + '。' : ' 请核对实际文件状态。'
+  if (outcome === 'published') return '改动已发布，后续同步或检查失败。' + check + ' ' + messageOf(reason)
+  if (outcome === 'partial') return '操作只完成了一部分。' + check + ' ' + messageOf(reason)
+  if (outcome === 'unknown') return '结果未确认，无法确认服务端结果；请检查实际文件状态后再决定是否重试。' + (paths.length ? check : '')
+  return messageOf(reason)
 }
 
 let authEpoch = 0
@@ -99,7 +124,10 @@ async function request<T>(url: string, init: RequestInit = {}, notifyUnauthorize
     const data = await response.json().catch(() => null)
     const detail = typeof data?.error === 'string' ? data.error : ''
     const reason = errors[response.status] ?? `请求失败（HTTP ${response.status}）。`
-    throw new ApiError(response.status, detail && detail !== reason ? `${reason} ${detail}` : reason)
+    const outcome = ['notApplied', 'published', 'partial', 'unknown'].includes(data?.outcome) ? data.outcome as WriteOutcome : undefined
+    const paths = Array.isArray(data?.paths) ? data.paths.filter((path: unknown) => typeof path === 'string') as string[] : []
+    throw new ApiError(response.status, detail && detail !== reason ? `${reason} ${detail}` : reason,
+      typeof data?.code === 'string' ? data.code : undefined, outcome, paths)
   }
   if (response.status === 204) return undefined as T
   try {
@@ -153,6 +181,9 @@ export const api = {
     return { directory: first.directory, entries, skippedPaths: first.skippedPaths ?? 0 }
   },
   listAll: (path: string, signal?: AbortSignal) => api.listDirectories(path, signal),
+  listDirectoryPage: (path: string, signal?: AbortSignal, cursor?: string) => api.list(path, false, signal, {
+    limit: 100, cursor, directoriesOnly: true,
+  }),
   info: (path: string) => request<Entry>(pathUrl('info', path)),
   storage: () => request<StorageInfo>('/api/storage'),
   text: (path: string, asText = false) => request<TextFile>(pathUrl('text', path) + (asText ? '&asText=true' : '')),
@@ -165,7 +196,7 @@ export const api = {
   remove: (path: string, notifyUnauthorized = true) => request<void>(pathUrl('entry', path), { method: 'DELETE' }, notifyUnauthorized),
   upload: (path: string, file: File) => request<Entry>(pathUrl('upload', path), { method: 'POST', body: file }),
   createArchive: (paths: string[], format: ArchiveFormat, requestId: string, signal: AbortSignal) => request<{ id: string }>('/api/archives', { ...json('POST', { paths, format, requestId }), signal }),
-  archiveStatus: (id: string, signal: AbortSignal) => request<ArchiveStatus>(archiveUrl(id), { signal }),
+  archiveStatus: (id: string, signal?: AbortSignal) => request<ArchiveStatus>(archiveUrl(id), { signal }),
 }
 
 export function messageOf(reason: unknown) {

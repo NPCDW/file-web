@@ -110,3 +110,21 @@ test('weighted copy progress reports committed items and leaves a failed directo
   assert.equal(result.outcomes[0].itemCount, 4)
   assert.equal(result.outcomes[1].state, 'failed')
 })
+
+test('published write errors keep the committed path and partial failures stop every later write', async () => {
+  const called = []
+  const result = await runBatch(entries, {
+    active: () => true,
+    progress: () => {},
+    execute: async entry => {
+      called.push(entry.path)
+      if (entry.name === 'first') throw new ApiError(500, '目录同步失败', 'postCommitCheckFailed', 'published', ['backup/first'])
+      if (entry.name === 'second') throw new ApiError(409, '部分删除', 'removeIncomplete', 'partial', ['origin/second'])
+    },
+  })
+  assert.equal(result.stop, 'partial')
+  assert.deepEqual(called, ['origin/first', 'origin/second'])
+  assert.deepEqual(result.outcomes.map(outcome => outcome.state), ['published', 'partial', 'skipped'])
+  assert.ok(result.outcomes[0].error.includes('/backup/first'))
+  assert.equal(batchSummary(result.outcomes), '成功 0 项，已发布但有异常 1 项，失败 0 项，部分完成 1 项，未执行 1 项')
+})

@@ -28,8 +28,24 @@ impl MoveSource {
     }
 
     pub(super) fn remove(&self, source: TransferItem<'_>) -> Result<()> {
+        let mut removed = false;
         self.root
-            .remove(source.parent, source.name, self.mount, &mut BTreeMap::new())
+            .remove(
+                source.parent,
+                source.name,
+                self.mount,
+                &mut BTreeMap::new(),
+                &mut removed,
+            )
+            .map_err(|error| {
+                if removed {
+                    error
+                        .code("removeIncomplete")
+                        .write(WriteOutcome::Partial, [])
+                } else {
+                    error
+                }
+            })
     }
 }
 
@@ -74,6 +90,7 @@ impl Node {
         name: &CStr,
         mount: u64,
         unlinked: &mut BTreeMap<(u64, u64), Stat>,
+        removed: &mut bool,
     ) -> Result<()> {
         let (fd, stat) = pin_on_mount(parent, name, mount)?;
         if Kind::from(&self.stat) == Kind::Directory {
@@ -83,7 +100,7 @@ impl Node {
             // Never enumerate for deletion. In a changed directory only individually verified
             // children are candidates; the directory itself is not ours to remove anymore.
             for (child_name, child) in &self.children {
-                child.remove(&fd, child_name, mount, unlinked)?;
+                child.remove(&fd, child_name, mount, unlinked, removed)?;
             }
             require(same_version(&self.stat, &stat))?;
             let after = fs::fstat(&fd)?;
@@ -91,13 +108,16 @@ impl Node {
             if self.children.is_empty() {
                 require(same_version(&stat, &after))?;
             }
-            return unlink_checked(parent, name, &after, AtFlags::REMOVEDIR);
+            unlink_checked(parent, name, &after, AtFlags::REMOVEDIR)?;
+            *removed = true;
+            return Ok(());
         }
 
         let key = (self.stat.st_dev, self.stat.st_ino);
         let expected = unlinked.get(&key).unwrap_or(&self.stat);
         require(same_data(&self.stat, &stat) && same_link_version(expected, &stat))?;
         unlink_checked(parent, name, &stat, AtFlags::empty())?;
+        *removed = true;
         if stat.st_nlink > 1 {
             // Our unlink changes ctime on *all* aliases. Take its new value from the still
             // pinned inode, only after confirming the expected link loss and unchanged data.
@@ -341,7 +361,7 @@ mod tests {
         let mut unlinked = BTreeMap::new();
         first
             .root
-            .remove(&files.root, c"a", first.mount, &mut unlinked)
+            .remove(&files.root, c"a", first.mount, &mut unlinked, &mut false)
             .unwrap();
         let f = File::options().write(true).open(&b).unwrap();
         let mtime = f.metadata().unwrap().modified().unwrap();
@@ -360,7 +380,7 @@ mod tests {
         assert!(
             second
                 .root
-                .remove(&files.root, c"b", second.mount, &mut unlinked)
+                .remove(&files.root, c"b", second.mount, &mut unlinked, &mut false)
                 .is_err()
         );
         assert_eq!(disk::read(b).unwrap(), b"new");

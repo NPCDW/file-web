@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
 use super::{
@@ -126,7 +126,17 @@ impl Snapshot {
 }
 
 impl Files {
+    #[cfg(test)]
     pub(crate) fn list_page(&self, query: ListQuery, owner: Option<String>) -> Result<Listing> {
+        self.list_page_cancellable(query, owner, None)
+    }
+
+    pub(crate) fn list_page_cancellable(
+        &self,
+        query: ListQuery,
+        owner: Option<String>,
+        cancelled: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Listing> {
         let ListQuery {
             path,
             nearest,
@@ -191,14 +201,32 @@ impl Files {
             return Ok(page);
         }
 
-        let _scan = self.listings.scan.lock().map_err(|_| Error::internal())?;
-        let (dir, path) = self.resolve_directory(&path, nearest, |_| Ok(()))?;
+        let _scan = loop {
+            if is_cancelled(cancelled) {
+                return Err(listing_cancelled());
+            }
+            match self.listings.scan.try_lock() {
+                Ok(guard) => break guard,
+                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
+                Err(TryLockError::Poisoned(_)) => return Err(Error::internal()),
+            }
+        };
+        let (dir, path) = self.resolve_directory(&path, nearest, |_| {
+            if is_cancelled(cancelled) {
+                Err(listing_cancelled())
+            } else {
+                Ok(())
+            }
+        })?;
         let stat = fs::fstat(&dir)?;
         let directory = Entry::new(path, &stat);
         let mut entries = Vec::new();
         let mut string_bytes = 0;
         let mut skipped_paths = 0;
         for item in Dir::read_from(&dir)? {
+            if is_cancelled(cancelled) {
+                return Err(listing_cancelled());
+            }
             let item = item?;
             let name = item.file_name();
             if super::is_dot(name) || name.to_bytes().starts_with(super::TEMP_PREFIX.as_bytes()) {
@@ -233,7 +261,7 @@ impl Files {
                 entry.path.capacity() + entry.name.capacity() + entry.permissions.capacity();
             entries.push(entry);
             if string_bytes + entries.capacity() * size_of::<Entry>() > CACHE_BYTES {
-                return Err(Error(
+                return Err(Error::new(
                     StatusCode::INSUFFICIENT_STORAGE,
                     "目录列表过大，请缩小搜索范围",
                 ));
@@ -259,6 +287,9 @@ impl Files {
                 comparison
             }
         });
+        if is_cancelled(cancelled) {
+            return Err(listing_cancelled());
+        }
         let total = entries.len();
         if total <= limit {
             return Ok(Listing {
@@ -301,5 +332,68 @@ impl Files {
         }
         snapshots.push_back(snapshot);
         Ok(page)
+    }
+}
+
+fn is_cancelled(cancelled: Option<&std::sync::atomic::AtomicBool>) -> bool {
+    cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn listing_cancelled() -> Error {
+    Error::new(StatusCode::REQUEST_TIMEOUT, "目录扫描已取消").code("listingCancelled")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    fn query() -> ListQuery {
+        ListQuery {
+            path: String::new(),
+            nearest: false,
+            cursor: None,
+            limit: Some(DEFAULT_LIMIT),
+            filter: String::new(),
+            sort: ListSort::default(),
+            descending: false,
+            directories_only: false,
+        }
+    }
+
+    #[test]
+    fn cancelled_scan_exits_while_waiting_for_the_shared_scan_slot() {
+        let root = tempfile::tempdir().unwrap();
+        let files = Arc::new(Files::new(root.path()).unwrap());
+        let _hold = files.listings.scan.lock().unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_files = files.clone();
+        let worker_cancelled = cancelled.clone();
+        let worker = std::thread::spawn(move || {
+            worker_files.list_page_cancellable(query(), None, Some(&worker_cancelled))
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+        let error = match worker.join().unwrap() {
+            Ok(_) => panic!("cancelled scan should stop while waiting"),
+            Err(error) => error,
+        };
+        assert_eq!(error.0, StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(error.1, "目录扫描已取消");
+    }
+
+    #[test]
+    fn cancelled_scan_returns_before_opening_or_walking_the_directory() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("folder")).unwrap();
+        let files = Files::new(root.path()).unwrap();
+        let cancelled = AtomicBool::new(true);
+        let error = match files.list_page_cancellable(query(), None, Some(&cancelled)) {
+            Ok(_) => panic!("cancelled scan should stop"),
+            Err(error) => error,
+        };
+        assert_eq!(error.0, StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(error.1, "目录扫描已取消");
     }
 }
